@@ -198,16 +198,24 @@ an option to cancel an in-progress upload.
 
 The backend is an Axum server with SQLite metadata storage and filesystem
 ciphertext storage. The frontend is a Dioxus WebAssembly application. Static
-assets support ETag revalidation; the server sends baseline security headers
-and an enforcing Content Security Policy. The policy blocks inline scripts,
-allows WebAssembly compilation, and permits inline style attributes for the
-dynamic UI.
+assets are embedded into the backend executable when built with
+`embedded-frontend`, and support ETag revalidation. A `public/` directory next
+to the executable overrides embedded files for custom deployments. The server
+sends baseline security headers and an enforcing Content Security Policy. The
+policy blocks inline scripts, allows WebAssembly compilation, and permits
+inline style attributes for the dynamic UI.
 
 ```bash
 git clone https://github.com/metantesan/mitsuzo.git
 cd mitsuzo
-cargo build --release -p backend -p cli
+cargo install dioxus-cli --version 0.7.10
+cd crates/frontend && dx build --release && cd ../..
+cargo build --release -p backend --features backend/embedded-frontend -p cli
 ```
+
+The embedded frontend build requires the Dioxus CLI step above. To replace the
+embedded files at runtime, place the desired site files under `public/` beside
+the backend executable.
 
 ### Configuration
 

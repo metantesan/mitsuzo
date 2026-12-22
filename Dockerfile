@@ -30,7 +30,7 @@ ENV APP_VERSION=${APP_VERSION}
 RUN cd crates/frontend && dx build --release
 
 # Build backend
-RUN cargo build --release --locked -p backend
+RUN cargo build --release --locked -p backend --features embedded-frontend
 
 # Stage 2: Runner
 FROM debian:trixie-slim
@@ -41,8 +41,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /app mitsuzo
 
-# Copy frontend assets and binary from builder stage
-COPY --from=builder /app/target/dx/mitsuzo-frontend/release/web/public ./public
+# Embed the frontend bundle in the backend executable. A public/ directory next
+# to the executable can still override the embedded files at runtime.
 COPY --from=builder /app/target/release/backend ./backend
 
 # Runtime data lives here; owned by the unprivileged user.

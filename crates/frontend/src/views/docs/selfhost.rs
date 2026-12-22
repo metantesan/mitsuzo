@@ -83,12 +83,16 @@ pub fn selfhost_section() -> Element {
             div {
                 class: "bg-bg rounded p-4 font-mono text-sm text-success space-y-1 mb-4 overflow-auto",
                 p { "cd crates/frontend && dx build --release && cd ../.." }
-                p { "cargo build --release -p backend -p cli" }
+                p { "cargo build --release -p backend --features backend/embedded-frontend -p cli" }
                 p { "./target/release/backend" }
             }
             p {
                 class: "text-muted text-sm",
                 {t!("docs-selfhost-more")}
+            }
+            p {
+                class: "text-muted text-sm",
+                {t!("docs-selfhost-assets")}
             }
         }
     }

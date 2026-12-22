@@ -276,7 +276,7 @@ pub fn split_paste_frame_with_nonce(data: &[u8]) -> Result<DecodedPasteFrame<'_>
     if data.len() < 4 {
         return Err("truncated paste frame".to_string());
     }
-    let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
     let end = 4usize
         .checked_add(len)
         .ok_or("invalid paste frame length")?;
@@ -308,7 +308,10 @@ pub fn split_paste_frame_with_nonce(data: &[u8]) -> Result<DecodedPasteFrame<'_>
         if header.len() < 32 {
             return Err("truncated XChaCha frame".to_string());
         }
-        (&header[32..], Some(header[8..32].try_into().unwrap()))
+        let nonce: [u8; 24] = header[8..32]
+            .try_into()
+            .map_err(|_| "truncated XChaCha frame".to_string())?;
+        (&header[32..], Some(nonce))
     } else {
         (header, None)
     };

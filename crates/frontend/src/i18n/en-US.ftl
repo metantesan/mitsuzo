@@ -248,6 +248,7 @@ docs-env-proxy-desc = Trust X-Forwarded-For / X-Real-IP from a reverse proxy (1,
 docs-env-origins-desc = Comma-separated browser origins allowed to call the API cross-origin. Empty means same-origin only.
 docs-selfhost-build = Build from Source
 docs-selfhost-more = CLI configuration: --base-url overrides MITSUZO_BASE_URL, which overrides config.yml in the OS config directory, the runtime directory, or /etc/mitsuzo. Use `mitsuzo config set base-url <URL>`, `config show`, and `config unset base-url` to edit the user config.
+docs-selfhost-assets = The frontend is embedded in the backend executable. A public/ directory beside the executable overrides the embedded files. Install the Dioxus CLI before building the frontend.
 e2e-encryption = End-to-End Encryption
 e2e-desc = Pastes are encrypted in your browser before upload. Your data is encrypted with a random per-paste content key (CEK), which is itself wrapped with a key derived from your password — so the password never directly touches your content and can be changed without re-encrypting. Keys never leave your device.
 e2e-item1 = Argon2id(password, salt) → 32-byte master key (19456 KiB memory, 2 iterations)

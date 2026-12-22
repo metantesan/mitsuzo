@@ -246,16 +246,26 @@ fn benchmark_crypto_primitives() {
     let salt = [0x31; 16];
     let content_key = [0x54; 32];
     let kek = [0x62; 32];
-    let (wrap_nonce, wrapped_key) = wrap_content_key(&content_key, &kek).unwrap();
+    let (wrap_nonce, wrapped_key) =
+        wrap_content_key(&content_key, &kek).expect("benchmark crypto operation should succeed");
 
     report("Argon2id + HKDF-SHA256", 8, || {
-        black_box(Argon2idHkdfSha256::derive(black_box(password), black_box(&salt)).unwrap());
+        black_box(
+            Argon2idHkdfSha256::derive(black_box(password), black_box(&salt))
+                .expect("benchmark crypto operation should succeed"),
+        );
     });
     report("Password paste envelope setup", 8, || {
-        black_box(encrypt_setup(black_box(password), black_box(&content_key)).unwrap());
+        black_box(
+            encrypt_setup(black_box(password), black_box(&content_key))
+                .expect("benchmark crypto operation should succeed"),
+        );
     });
     report("Password key wrap (ChaCha20-Poly1305)", 2_000, || {
-        black_box(wrap_content_key(black_box(&content_key), black_box(&kek)).unwrap());
+        black_box(
+            wrap_content_key(black_box(&content_key), black_box(&kek))
+                .expect("benchmark crypto operation should succeed"),
+        );
     });
     report("Password key unwrap (ChaCha20-Poly1305)", 2_000, || {
         black_box(
@@ -264,7 +274,7 @@ fn benchmark_crypto_primitives() {
                 black_box(&wrap_nonce),
                 black_box(&kek),
             )
-            .unwrap(),
+            .expect("benchmark crypto operation should succeed"),
         );
     });
     report("Password validation HMAC-SHA256", 20_000, || {
@@ -282,9 +292,11 @@ fn benchmark_crypto_primitives() {
     let recipient_private = [0x72; 32];
     let sender_public = pubkey_from_scalar(&sender_private);
     let recipient_public = pubkey_from_scalar(&recipient_private);
-    let shared = ecdh_shared_secret(&sender_private, &recipient_public).unwrap();
+    let shared = ecdh_shared_secret(&sender_private, &recipient_public)
+        .expect("benchmark crypto operation should succeed");
     let (recipient_nonce, recipient_wrapped) =
-        seal_content_key_for_recipient(&sender_private, &recipient_public, &content_key).unwrap();
+        seal_content_key_for_recipient(&sender_private, &recipient_public, &content_key)
+            .expect("benchmark crypto operation should succeed");
 
     report("Account X25519 scalar derivation", 20_000, || {
         black_box(derive_account_scalar(black_box(&account_seed)));
@@ -295,7 +307,7 @@ fn benchmark_crypto_primitives() {
     report("X25519 ECDH shared secret", 10_000, || {
         black_box(
             X25519::shared_secret(black_box(&sender_private), black_box(&recipient_public))
-                .unwrap(),
+                .expect("benchmark crypto operation should succeed"),
         );
     });
     report("Recipient CEK HKDF-SHA256", 20_000, || {
@@ -311,7 +323,7 @@ fn benchmark_crypto_primitives() {
                     black_box(&recipient_public),
                     black_box(&content_key),
                 )
-                .unwrap(),
+                .expect("benchmark crypto operation should succeed"),
             );
         },
     );
@@ -326,7 +338,7 @@ fn benchmark_crypto_primitives() {
                     black_box(&recipient_nonce),
                     black_box(&recipient_wrapped),
                 )
-                .unwrap(),
+                .expect("benchmark crypto operation should succeed"),
             );
         },
     );

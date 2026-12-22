@@ -22,23 +22,29 @@ use mitsuzo_utils::{
 };
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Component, Path as FsPath};
 use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncReadExt;
 use tracing::info;
 
 /// A static file plus its precomputed strong ETag.
 struct StaticAsset {
-    content: String,
+    content: Bytes,
     etag: String,
 }
+
+#[cfg(feature = "embedded-frontend")]
+static EMBEDDED_FRONTEND: include_dir::Dir<'_> = include_dir::include_dir!(
+    "$CARGO_MANIFEST_DIR/../../target/dx/mitsuzo-frontend/release/web/public"
+);
 
 fn static_cache() -> &'static Mutex<HashMap<String, StaticAsset>> {
     static CACHE: OnceLock<Mutex<HashMap<String, StaticAsset>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn etag(content: &str) -> String {
-    let digest = sha256_digest(content.as_bytes());
+fn etag(content: &[u8]) -> String {
+    let digest = sha256_digest(content);
     format!(
         "\"{}\"",
         digest
@@ -48,9 +54,43 @@ fn etag(content: &str) -> String {
     )
 }
 
-/// Read a file from the executable's `public/` directory, caching its content
-/// and ETag. Assets are immutable for the process lifetime, so this avoids
-/// re-reading and re-hashing them on every request.
+fn safe_static_path(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('\\')
+        && FsPath::new(name)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Prefer files beside the executable for custom deployments, then serve the
+/// compile-time embedded frontend when the binary was built with that feature.
+fn read_static(name: &str) -> Result<Bytes, StatusCode> {
+    if !safe_static_path(name) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    if let Some(public_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(|path| path.join("public")))
+        .and_then(|path| fs::canonicalize(path).ok())
+        && let Ok(path) = fs::canonicalize(public_dir.join(name))
+        && path.starts_with(&public_dir)
+        && path.is_file()
+    {
+        return fs::read(path)
+            .map(Bytes::from)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[cfg(feature = "embedded-frontend")]
+    if let Some(file) = EMBEDDED_FRONTEND.get_file(name) {
+        return Ok(Bytes::from_static(file.contents()));
+    }
+
+    Err(StatusCode::NOT_FOUND)
+}
+
+/// Load a static file and its ETag once per process.
 fn load_static(name: &str) -> Result<StaticAsset, StatusCode> {
     if let Some(asset) = static_cache()
         .lock()
@@ -63,10 +103,7 @@ fn load_static(name: &str) -> Result<StaticAsset, StatusCode> {
         });
     }
 
-    let exe = std::env::current_exe().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let parent = exe.parent().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let content = fs::read_to_string(parent.join("public").join(name))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let content = read_static(name)?;
     let asset = StaticAsset {
         etag: etag(&content),
         content,
@@ -84,44 +121,53 @@ fn load_static(name: &str) -> Result<StaticAsset, StatusCode> {
     Ok(asset)
 }
 
-fn index_html() -> Result<StaticAsset, StatusCode> {
-    load_static("index.html")
-}
-
-fn static_response(headers: &HeaderMap, content: &str, tag: &str, content_type: &str) -> Response {
+fn static_response(
+    headers: &HeaderMap,
+    asset: &StaticAsset,
+    content_type: &str,
+    cache_control: &str,
+) -> Response {
     let etag_value =
-        HeaderValue::from_str(tag).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
-    if headers.get(header::IF_NONE_MATCH).map(|v| v.as_bytes()) == Some(tag.as_bytes()) {
+        HeaderValue::from_str(&asset.etag).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+    if headers.get(header::IF_NONE_MATCH).map(|v| v.as_bytes()) == Some(asset.etag.as_bytes()) {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag_value)
+            .header(header::CACHE_CONTROL, cache_control)
             .body(Body::empty())
             .expect("empty body");
     }
     Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ETAG, etag_value)
-        .body(Body::from(content.to_owned()))
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(Body::from(asset.content.clone()))
         .expect("valid response")
 }
 
 pub async fn serve_index(headers: HeaderMap) -> Result<Response, StatusCode> {
-    let asset = index_html()?;
-    Ok(static_response(
-        &headers,
-        &asset.content,
-        &asset.etag,
-        "text/html",
-    ))
+    let asset = load_static("index.html").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(static_response(&headers, &asset, "text/html", "no-cache"))
 }
 
 pub async fn fallback_to_index(headers: HeaderMap) -> Result<Response, StatusCode> {
-    let asset = index_html()?;
+    serve_index(headers).await
+}
+
+pub async fn serve_asset(
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let name = format!("assets/{name}");
+    let asset = load_static(&name)?;
+    let content_type = mime_guess::from_path(&name)
+        .first_or_octet_stream()
+        .to_string();
     Ok(static_response(
         &headers,
-        &asset.content,
-        &asset.etag,
-        "text/html",
+        &asset,
+        &content_type,
+        "public, max-age=31536000, immutable",
     ))
 }
 
@@ -131,17 +177,21 @@ pub async fn robots_txt(headers: HeaderMap) -> Result<Response, StatusCode> {
     match load_static("robots.txt") {
         Ok(asset) => Ok(static_response(
             &headers,
-            &asset.content,
-            &asset.etag,
+            &asset,
             "text/plain",
+            "public, max-age=3600",
         )),
         Err(_) => {
-            let tag = etag(DEFAULT_ROBOTS_TXT);
+            let content = Bytes::from_static(DEFAULT_ROBOTS_TXT.as_bytes());
+            let asset = StaticAsset {
+                etag: etag(&content),
+                content,
+            };
             Ok(static_response(
                 &headers,
-                DEFAULT_ROBOTS_TXT,
-                &tag,
+                &asset,
                 "text/plain",
+                "public, max-age=3600",
             ))
         }
     }
@@ -151,9 +201,9 @@ pub async fn install_script(headers: HeaderMap) -> Result<Response, StatusCode> 
     let asset = load_static("install.sh")?;
     Ok(static_response(
         &headers,
-        &asset.content,
-        &asset.etag,
+        &asset,
         "text/plain; charset=utf-8",
+        "public, max-age=3600",
     ))
 }
 
@@ -651,7 +701,12 @@ pub(crate) async fn get_paste(
     state.db.increment_success().await;
 
     let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
-        Some(nonce.as_slice().try_into().unwrap())
+        Some(
+            nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        )
     } else {
         None
     };
@@ -659,7 +714,7 @@ pub(crate) async fn get_paste(
         .get(..12)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
         .try_into()
-        .unwrap();
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if nonce.len() != 12 && xchacha_nonce.is_none() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
@@ -928,7 +983,12 @@ pub(crate) async fn get_paste_data(
         .await
         .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
     let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
-        Some(nonce.as_slice().try_into().unwrap())
+        Some(
+            nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
+        )
     } else {
         None
     };
@@ -936,7 +996,7 @@ pub(crate) async fn get_paste_data(
         .get(..12)
         .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?
         .try_into()
-        .unwrap();
+        .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
     if nonce.len() != 12 && xchacha_nonce.is_none() {
         return Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
     }
@@ -1410,4 +1470,43 @@ pub async fn get_account_inbox(
     Ok(encode(&InboxResponse {
         pastes: state.db.list_recipient_pastes(&record.kid).await,
     }))
+}
+
+#[cfg(test)]
+mod static_asset_tests {
+    use super::*;
+
+    #[test]
+    fn static_paths_must_stay_within_public_root() {
+        assert!(safe_static_path("index.html"));
+        assert!(safe_static_path("assets/app.js"));
+        for path in [
+            "",
+            ".",
+            "/index.html",
+            "../secret",
+            "assets/../../secret",
+            "assets/..",
+            "assets\\app.js",
+        ] {
+            assert!(!safe_static_path(path), "path should be rejected: {path}");
+        }
+    }
+
+    #[test]
+    fn etags_are_strong_and_stable() {
+        let first = etag(b"index");
+        assert_eq!(first, etag(b"index"));
+        assert_ne!(first, etag(b"other"));
+        assert!(first.starts_with('"') && first.ends_with('"'));
+        assert_eq!(first.len(), 66);
+    }
+
+    #[test]
+    fn missing_static_file_is_not_found() {
+        assert_eq!(
+            read_static("definitely-missing-static-file").unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }

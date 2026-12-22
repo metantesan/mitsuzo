@@ -10,11 +10,7 @@ use axum::{
     routing::{get, post, put},
 };
 use mitsuzo_types::UPLOAD_CHUNK_SIZE;
-use std::path::PathBuf;
-use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
-    services::ServeDir,
-};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Headers the API accepts from cross-origin clients.
 fn allowed_headers() -> Vec<HeaderName> {
@@ -111,11 +107,6 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
 }
 
 pub fn app_router(state: AppState) -> Router {
-    let assets_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.join("public/assets")))
-        .unwrap_or_else(|| PathBuf::from("public/assets"));
-
     // The API subrouter carries its own state, so nest it after the outer
     // router resolves its state (the stateful `/readyz` route needs `AppState`).
     let api = api_router(state.clone());
@@ -124,9 +115,9 @@ pub fn app_router(state: AppState) -> Router {
         .route("/", get(handlers::serve_index))
         .route("/robots.txt", get(handlers::robots_txt))
         .route("/install.sh", get(handlers::install_script))
+        .route("/assets/{*path}", get(handlers::serve_asset))
         .route("/healthz", get(handlers::healthz))
         .route("/readyz", get(handlers::readyz))
-        .nest_service("/assets", ServeDir::new(assets_path))
         .fallback(get(handlers::fallback_to_index))
         .with_state(state)
         .nest("/api", api)

@@ -184,7 +184,7 @@ fn persist_account(
 fn parse_hex(s: &str) -> Vec<u8> {
     s.as_bytes()
         .chunks(2)
-        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap_or("ff"), 16).unwrap())
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap_or("ff"), 16).unwrap_or(0xff))
         .collect()
 }
 

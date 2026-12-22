@@ -12,6 +12,9 @@ getrandom.workspace = true
 zeroize.workspace = true
 mitsuzo-types = { workspace = true }
 
+[lints]
+workspace = true
+
 [[bench]]
 name = "encryption"
 harness = false

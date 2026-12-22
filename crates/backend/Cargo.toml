@@ -6,6 +6,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+embedded-frontend = ["dep:include_dir"]
+
 [lib]
 path = "src/lib.rs"
 
@@ -32,6 +35,11 @@ mitsuzo-utils = { workspace = true }
 getrandom.workspace = true
 mitsuzo-migration = { path = "../migration" }
 sea-orm-migration.workspace = true
+include_dir = { workspace = true, optional = true }
+mime_guess.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

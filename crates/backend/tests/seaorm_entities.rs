@@ -19,8 +19,8 @@ async fn test_database() -> sea_orm::DatabaseConnection {
     let _ = std::fs::remove_file(&path);
     let db = Database::connect(format!("sqlite://{}?mode=rwc", path.display()))
         .await
-        .unwrap();
-    Migrator::up(&db, None).await.unwrap();
+        .expect("connect to test sqlite database");
+    Migrator::up(&db, None).await.expect("run test migrations");
     db
 }
 

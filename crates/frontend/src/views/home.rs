@@ -1390,9 +1390,9 @@ pub fn home_view() -> Element {
                                 if let Some(input) = input
                                     && let Some(files) = input.files()
                                         && let Some(file) = files.get(0) {
-                                            file_data.set(Some(file));
-                                            file_name.set(Some(files.get(0).unwrap().name()));
-                                            file_content_type.set(Some(files.get(0).unwrap().type_()));
+                                            file_data.set(Some(file.clone()));
+                                            file_name.set(Some(file.name()));
+                                            file_content_type.set(Some(file.type_()));
                                             input.set_value("");
                                         }
                             }

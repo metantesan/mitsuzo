@@ -248,6 +248,7 @@ docs-env-proxy-desc = اعتماد به X-Forwarded-For / X-Real-IP از پرو�
 docs-env-origins-desc = دامنه‌های مرورگری مجاز برای فراخوانی cross-origin API، جداشده با کاما. خالی یعنی فقط same-origin.
 docs-selfhost-build = ساخت از سورس
 docs-selfhost-more = پیکربندی CLI: گزینهٔ --base-url بر MITSUZO_BASE_URL اولویت دارد و آن هم بر config.yml در پوشه پیکربندی سیستم‌عامل، پوشه runtime یا /etc/mitsuzo اولویت دارد. برای ویرایش پیکربندی کاربر از `mitsuzo config set base-url <URL>`، `config show` و `config unset base-url` استفاده کنید.
+docs-selfhost-assets = فرانت‌اند داخل فایل اجرایی backend قرار می‌گیرد. پوشهٔ public/ کنار فایل اجرایی، فایل‌های جاسازی‌شده را بازنویسی می‌کند. برای ساخت فرانت‌اند، Dioxus CLI را نصب کنید.
 e2e-encryption = رمزگذاری E2E
 e2e-desc = Pasteها در مرورگر شما قبل از ارسال رمزگذاری می‌شوند. داده‌های شما با یک کلید محتوای تصادفی مخصوص هر Paste (CEK) رمزگذاری می‌شود که خودش با کلیدی مشتق‌شده از رمز عبور شما کپسوله می‌شود — بنابراین رمز عبور هرگز مستقیماً به محتوای شما نمی‌رسد و می‌توان بدون رمزگذاری مجدد، آن را تغییر داد. کلیدها هرگز دستگاه شما را ترک نمی‌کنند.
 e2e-item1 = Argon2id(password, salt) → کلید اصلی ۳۲ بایت (۱۹۴۵۶ KiB memory, 2 iterations)

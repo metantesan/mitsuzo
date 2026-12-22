@@ -305,7 +305,7 @@ fn bar_template(main: &str, remainder: &str) -> indicatif::ProgressStyle {
     indicatif::ProgressStyle::with_template(&format!(
         "{{spinner:.cyan}} [{{bar:32.{main}}}] {{percent}}% {{msg}} {remainder}"
     ))
-    .unwrap()
+    .expect("valid progress bar template")
     .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"])
     .progress_chars("━╾─")
 }
@@ -852,7 +852,7 @@ async fn finish_decrypt(
                 }
                 // Store by region index: threads finish in arbitrary order, so
                 // appending directly would jumble the plaintext.
-                let mut r = results.lock().unwrap();
+                let mut r = results.lock().expect("decrypt results mutex poisoned");
                 r.push((t, local));
             });
         }
@@ -864,7 +864,10 @@ async fn finish_decrypt(
         eyre::bail!("Failed to authenticate paste content");
     }
 
-    let mut results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+    let mut results = Arc::try_unwrap(results)
+        .expect("decrypt worker threads should release results")
+        .into_inner()
+        .expect("decrypt results mutex poisoned");
     results.sort_by_key(|(t, _)| *t);
     let mut decrypted: Vec<u8> = results.into_iter().flat_map(|(_, buf)| buf).collect();
     if let Some(expected) = expected_plaintext_hash {
@@ -1018,21 +1021,23 @@ async fn main() -> eyre::Result<()> {
                 }
             }
 
-            let (content, data_type, filename) = if file.as_deref() == Some("-") || file.is_none() {
-                let mut buffer = Vec::new();
-                io::stdin().read_to_end(&mut buffer)?;
-                (buffer, DataType::Text, None)
-            } else {
-                let file_path = file.as_ref().unwrap();
-                let data = std::fs::read(file_path)?;
-                (
-                    data,
-                    DataType::File,
-                    PathBuf::from(file_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(String::from),
-                )
+            let (content, data_type, filename) = match file.as_deref() {
+                None | Some("-") => {
+                    let mut buffer = Vec::new();
+                    io::stdin().read_to_end(&mut buffer)?;
+                    (buffer, DataType::Text, None)
+                }
+                Some(file_path) => {
+                    let data = std::fs::read(file_path)?;
+                    (
+                        data,
+                        DataType::File,
+                        PathBuf::from(file_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(String::from),
+                    )
+                }
             };
 
             let total_enc_chunks = if content.is_empty() {
@@ -1203,7 +1208,10 @@ async fn main() -> eyre::Result<()> {
                             pb.set_position(prev as u64 + 1);
                             pb.set_message(indicatif::HumanBytes(local.len() as u64).to_string());
                         }
-                        results.lock().unwrap().push((t, local));
+                        results
+                            .lock()
+                            .expect("encrypt results mutex poisoned")
+                            .push((t, local));
                     });
                 }
             });
@@ -1211,7 +1219,10 @@ async fn main() -> eyre::Result<()> {
             if encrypt_failed.load(Ordering::Relaxed) {
                 eyre::bail!("Failed to encrypt paste content");
             }
-            let mut results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+            let mut results = Arc::try_unwrap(results)
+                .expect("encrypt worker threads should release results")
+                .into_inner()
+                .expect("encrypt results mutex poisoned");
             results.sort_by_key(|(t, _)| *t);
             let mut ciphertext: Vec<u8> = results.into_iter().flat_map(|(_, buf)| buf).collect();
             pb.finish_and_clear();
@@ -1323,7 +1334,7 @@ async fn main() -> eyre::Result<()> {
             let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut handles = Vec::new();
             for i in start_chunk..total_up_chunks as u32 {
-                let permit = sem.clone().acquire_owned().await.unwrap();
+                let permit = sem.clone().acquire_owned().await?;
                 let client = client.clone();
                 let pb = pb.clone();
                 let url = url.clone();
@@ -1533,7 +1544,7 @@ async fn main() -> eyre::Result<()> {
                             && let Ok(data) = resp.bytes().await
                             && let Ok((_, _, _, slice, _)) = split_paste_frame_with_nonce(&data)
                         {
-                            let mut b = buf.lock().unwrap();
+                            let mut b = buf.lock().expect("download buffer mutex poisoned");
                             b[s as usize..][..slice.len()].copy_from_slice(slice);
                             pb.inc(slice.len() as u64);
                             pb.set_message(indicatif::HumanBytes(pb.position()).to_string());
@@ -1560,7 +1571,10 @@ async fn main() -> eyre::Result<()> {
                 return Ok(());
             }
 
-            let encrypted = Arc::try_unwrap(buf).unwrap().into_inner().unwrap();
+            let encrypted = Arc::try_unwrap(buf)
+                .expect("download tasks should release buffer")
+                .into_inner()
+                .expect("download buffer mutex poisoned");
 
             // The password-wrapped content key rides in the blob metadata frame
             // fetched above, served only after the server verified the password.

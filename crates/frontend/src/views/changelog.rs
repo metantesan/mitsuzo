@@ -14,6 +14,18 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.15.9",
+            date: "2026-11-25",
+            items_en: vec![
+                "Embedded the built frontend in the backend executable, with an optional public/ directory override for self-hosters",
+                "Fixed workspace lint inheritance so release CLI builds pass when Cargo warnings are denied",
+            ],
+            items_fa: vec![
+                "جاسازی فرانت‌اند ساخته‌شده در فایل اجرایی backend، همراه با امکان بازنویسی از طریق پوشهٔ public/ برای میزبانی شخصی",
+                "اصلاح ارث‌بری تنظیمات lint در workspace تا ساخت نسخهٔ CLI هنگام ممنوع بودن هشدارهای Cargo موفق شود",
+            ],
+        },
+        Change {
             version: "v0.15.8",
             date: "2026-11-25",
             items_en: vec![

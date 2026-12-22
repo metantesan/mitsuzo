@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.15.8"
+version = "0.15.9"
 license = "BSD-3-Clause"
 authors = ["hikari <me@metantesan.com>"]
 edition = "2024"
@@ -64,7 +64,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rand = "0.10"
 axum = "0.8"
-tower-http = { version = "0.7", features = ["cors", "fs"] }
+tower-http = { version = "0.7", features = ["cors"] }
 sea-orm = { version = "2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 sea-orm-migration = { version = "2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
 async-trait = "0.1"
@@ -77,6 +77,8 @@ colored = "3.0.0"
 
 bip39 = { version = "3", default-features = false, features = ["std"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+include_dir = "0.7.4"
+mime_guess = "2"
 
 [profile.release]
 opt-level = "z"
