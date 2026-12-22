@@ -438,7 +438,7 @@ dependencies = [
  "color-eyre",
  "eyre",
  "futures",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "include_dir",
  "mime_guess",
  "mitsuzo-migration",
@@ -777,7 +777,7 @@ dependencies = [
  "colored",
  "dirs",
  "eyre",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indicatif",
  "mitsuzo-types",
  "mitsuzo-utils",
@@ -2146,14 +2146,14 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -2823,7 +2823,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -3188,7 +3188,7 @@ dependencies = [
  "dioxus",
  "dioxus-i18n",
  "futures",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "gloo-file",
  "js-sys",
  "log",
@@ -3227,7 +3227,7 @@ dependencies = [
 name = "mitsuzo-utils"
 version = "0.15.9"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "mitsuzo-types",
  "orion",
  "zeroize",
@@ -3452,7 +3452,7 @@ dependencies = [
  "cmov",
  "ct-codecs",
  "fiat-crypto",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "subtle",
  "zeroize",
 ]
@@ -3690,7 +3690,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.3",
  "rand_pcg",
@@ -3736,9 +3736,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -3768,7 +3768,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
