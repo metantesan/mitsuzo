@@ -19,7 +19,6 @@ repository = "https://github.com/metantesan/mitsuzo"
 [workspace.dependencies]
 mitsuzo-types = { path = "crates/types" }
 mitsuzo-utils = { path = "crates/utils" }
-cli = { path = "crates/cli" }
 
 base64 = "0.23"
 bitcode = { version = "0.6.7", features = ["serde"] }
