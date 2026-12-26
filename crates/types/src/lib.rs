@@ -333,59 +333,6 @@ pub fn split_paste_frame(data: &[u8]) -> Result<(GetPasteHeader, &[u8]), String>
     Ok((header, &data[4 + len..]))
 }
 
-#[cfg(test)]
-mod frame_tests {
-    use super::*;
-
-    #[test]
-    fn extended_frames_are_distinct_and_legacy_frames_still_decode() {
-        let header = GetPasteHeader {
-            id: "123456".into(),
-            nonce: [1; 12],
-            data_type: DataType::Text,
-            filename: None,
-            content_type: None,
-            total_size: 5,
-            total_chunks: 1,
-            allow_download: true,
-            key: None,
-            try_count: 5,
-            ttl: 60,
-            burn_after_read: false,
-            recipient: None,
-        };
-        let mut legacy = header.encode_frame();
-        legacy.extend_from_slice(b"body");
-        let (parsed, nonce, kem, body, integrity) = split_paste_frame_with_nonce(&legacy).unwrap();
-        assert_eq!(parsed, header);
-        assert_eq!(nonce, None);
-        assert_eq!(kem, None);
-        assert!(!integrity);
-        assert_eq!(body, b"body");
-        assert_eq!(split_paste_frame(&legacy).unwrap().0, header);
-        let mut extended = header.encode_xchacha_frame(&[9; 24]);
-        extended.extend_from_slice(b"body");
-        let (parsed, nonce, kem, body, integrity) =
-            split_paste_frame_with_nonce(&extended).unwrap();
-        assert_eq!(parsed, header);
-        assert_eq!(nonce, Some([9; 24]));
-        assert_eq!(kem, None);
-        assert!(!integrity);
-        assert_eq!(body, b"body");
-        assert!(split_paste_frame(&extended).is_err());
-        assert!(split_paste_frame_with_nonce(&extended[..20]).is_err());
-        let mut integrity_frame = header.encode_blake3_frame(None, Some([7; 24]));
-        integrity_frame.extend_from_slice(b"body");
-        let (parsed, nonce, kem, body, integrity) =
-            split_paste_frame_with_nonce(&integrity_frame).unwrap();
-        assert_eq!(parsed, header);
-        assert_eq!(nonce, Some([7; 24]));
-        assert_eq!(kem, None);
-        assert_eq!(body, b"body");
-        assert!(integrity);
-    }
-}
-
 /// The recipient account a paste is encrypted to, served pre-auth so the
 /// client can tell the user exactly which account must be unlocked.
 #[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
@@ -582,4 +529,57 @@ pub struct GetStatsResponse {
     pub demo_mode: bool,
     pub max_ttl_seconds: u32,
     pub max_file_size: u64,
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn extended_frames_are_distinct_and_legacy_frames_still_decode() {
+        let header = GetPasteHeader {
+            id: "123456".into(),
+            nonce: [1; 12],
+            data_type: DataType::Text,
+            filename: None,
+            content_type: None,
+            total_size: 5,
+            total_chunks: 1,
+            allow_download: true,
+            key: None,
+            try_count: 5,
+            ttl: 60,
+            burn_after_read: false,
+            recipient: None,
+        };
+        let mut legacy = header.encode_frame();
+        legacy.extend_from_slice(b"body");
+        let (parsed, nonce, kem, body, integrity) = split_paste_frame_with_nonce(&legacy).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(nonce, None);
+        assert_eq!(kem, None);
+        assert!(!integrity);
+        assert_eq!(body, b"body");
+        assert_eq!(split_paste_frame(&legacy).unwrap().0, header);
+        let mut extended = header.encode_xchacha_frame(&[9; 24]);
+        extended.extend_from_slice(b"body");
+        let (parsed, nonce, kem, body, integrity) =
+            split_paste_frame_with_nonce(&extended).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(nonce, Some([9; 24]));
+        assert_eq!(kem, None);
+        assert!(!integrity);
+        assert_eq!(body, b"body");
+        assert!(split_paste_frame(&extended).is_err());
+        assert!(split_paste_frame_with_nonce(&extended[..20]).is_err());
+        let mut integrity_frame = header.encode_blake3_frame(None, Some([7; 24]));
+        integrity_frame.extend_from_slice(b"body");
+        let (parsed, nonce, kem, body, integrity) =
+            split_paste_frame_with_nonce(&integrity_frame).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(nonce, Some([7; 24]));
+        assert_eq!(kem, None);
+        assert_eq!(body, b"body");
+        assert!(integrity);
+    }
 }
