@@ -14,6 +14,18 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.15.10",
+            date: "2026-12-27",
+            items_en: vec![
+                "Added `mitsuzo benchmark` to measure multi-threaded ChaCha20-Poly1305 and XChaCha20-Poly1305 encryption and decryption throughput with configurable data size, chunk size, and worker count",
+                "Added selectable chunk sizes to the browser benchmark to compare cipher throughput across chunk sizes",
+            ],
+            items_fa: vec![
+                "افزودن `mitsuzo benchmark` برای سنجش سرعت رمزگذاری و رمزگشایی چندریسمانی ChaCha20-Poly1305 و XChaCha20-Poly1305 با اندازهٔ داده، اندازهٔ chunk و تعداد worker قابل تنظیم",
+                "افزودن اندازه‌های قابل انتخاب chunk به سنجش کارایی مرورگر برای مقایسهٔ سرعت رمزها در اندازه‌های مختلف chunk",
+            ],
+        },
+        Change {
             version: "v0.15.9",
             date: "2026-11-25",
             items_en: vec![

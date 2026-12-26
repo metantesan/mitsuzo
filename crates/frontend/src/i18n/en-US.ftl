@@ -298,6 +298,7 @@ cli-get = Get: cli get <id> [-o output]
 cli-passwd = Change password: cli passwd <id>
 cli-account = Account: mitsuzo account register | account login | account import
 cli-config = Config: mitsuzo config set base-url https://your-server.example | config show | config unset base-url
+cli-benchmark = Benchmark: mitsuzo benchmark [--size-mib N] [--chunk-size-kib N]
 docs-accounts-title = Accounts & Paste-to-User
 docs-accounts-desc = Mitsuzo accounts are zero-knowledge identities. A BIP39 seed phrase deterministically derives the X25519 account key and X-Wing decapsulation key. The server stores their public keys and a display name; private keys remain on your device, protected by your account password.
 docs-accounts-item1 = Your seed phrase is the only backup — anyone with it controls your account. Write it down.

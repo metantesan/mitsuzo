@@ -2,8 +2,11 @@ use crate::utils::sleep_ms;
 use dioxus::prelude::*;
 use mitsuzo_utils::ContentCipherKind;
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
+const DEFAULT_CHUNK_KIB: usize = 64;
+const DECRYPT_POOL_BYTES: usize = 16 * MIB;
+const PROGRESS_BYTES: usize = 4 * MIB;
 
 #[derive(Clone, Copy, PartialEq)]
 struct CipherResult {
@@ -13,10 +16,18 @@ struct CipherResult {
 }
 
 #[derive(Clone, PartialEq)]
+struct BenchmarkReport {
+    bytes: usize,
+    chunk_size: usize,
+    rows: Vec<CipherResult>,
+}
+
+#[derive(Clone, PartialEq)]
 struct BenchmarkProgress {
     step: usize,
     phase: &'static str,
     cipher: String,
+    chunk_size: usize,
     completed_chunks: usize,
     total_chunks: usize,
 }
@@ -28,9 +39,20 @@ fn now_ms() -> Result<f64, String> {
         .ok_or_else(|| "High-resolution browser timer is unavailable".to_string())
 }
 
+fn chunk_size_label(chunk_size: usize) -> String {
+    if chunk_size >= MIB && chunk_size.is_multiple_of(MIB) {
+        format!("{} MiB", chunk_size / MIB)
+    } else if chunk_size >= KIB && chunk_size.is_multiple_of(KIB) {
+        format!("{} KiB", chunk_size / KIB)
+    } else {
+        format!("{chunk_size} bytes")
+    }
+}
+
 async fn benchmark_cipher(
     cipher: ContentCipherKind,
     bytes: usize,
+    chunk_size: usize,
     mut progress: impl FnMut(&'static str, usize, usize) + 'static,
 ) -> Result<CipherResult, String> {
     let mut key = [0u8; 32];
@@ -39,20 +61,23 @@ async fn benchmark_cipher(
     getrandom::fill(&mut nonce)
         .map_err(|error| format!("Random nonce generation failed: {error}"))?;
 
-    // Reuse one 64 KiB buffer so large runs measure cipher throughput without
-    // allocating the entire file and ciphertext in browser memory.
-    let plaintext: Vec<u8> = (0..CHUNK_SIZE)
+    // Reuse one chunk-sized buffer so large runs measure cipher throughput
+    // without allocating the entire file and ciphertext in browser memory.
+    let plaintext: Vec<u8> = (0..chunk_size)
         .map(|i| ((i * 31 + i / 251) & 0xff) as u8)
         .collect();
-    let chunk_count = bytes.div_ceil(CHUNK_SIZE);
-    let mut encrypted = Vec::with_capacity(CHUNK_SIZE + 16);
+    let chunk_count = bytes.div_ceil(chunk_size);
+    let last_chunk_len = bytes - (chunk_count - 1) * chunk_size;
+    let has_partial_last = last_chunk_len < chunk_size;
+    let progress_interval = (PROGRESS_BYTES / chunk_size).max(1);
+    let mut encrypted = Vec::with_capacity(chunk_size + 16);
     let mut paused_ms = 0.0;
     progress("Encrypting", 0, chunk_count);
     sleep_ms(0).await;
     let encrypt_start = now_ms()?;
     for index in 0..chunk_count {
-        let offset = index * CHUNK_SIZE;
-        let chunk_len = (bytes - offset).min(CHUNK_SIZE);
+        let offset = index * chunk_size;
+        let chunk_len = (bytes - offset).min(chunk_size);
         encrypted.clear();
         cipher.encrypt_chunk(
             &key,
@@ -61,7 +86,7 @@ async fn benchmark_cipher(
             &plaintext[..chunk_len],
             &mut encrypted,
         )?;
-        if (index + 1) % 64 == 0 && index + 1 < chunk_count {
+        if (index + 1) % progress_interval == 0 && index + 1 < chunk_count {
             let pause_start = now_ms()?;
             progress("Encrypting", index + 1, chunk_count);
             sleep_ms(0).await;
@@ -71,15 +96,21 @@ async fn benchmark_cipher(
     progress("Encrypting", chunk_count, chunk_count);
     let encrypt_seconds = ((now_ms()? - encrypt_start - paused_ms) / 1000.0).max(0.000_001);
 
-    // Precompute a bounded pool of ciphertexts outside the timed section.
-    // Cycling through distinct chunk indexes exercises nonce derivation while
-    // avoiding hundreds of MiB of retained ciphertext at the 1 GiB setting.
-    let decrypt_pool_len = chunk_count.min(256);
+    // Precompute a bounded pool of full-chunk ciphertexts outside the timed
+    // section. Cycling through distinct chunk indexes exercises nonce
+    // derivation while keeping retained ciphertext memory bounded.
+    let full_chunk_count = if has_partial_last {
+        chunk_count - 1
+    } else {
+        chunk_count
+    };
+    let decrypt_pool_len = full_chunk_count.min((DECRYPT_POOL_BYTES / chunk_size).max(1));
+    let decrypt_sample_count = decrypt_pool_len + usize::from(has_partial_last);
     let mut encrypted_pool = Vec::with_capacity(decrypt_pool_len);
-    progress("Preparing decryption samples", 0, decrypt_pool_len);
+    progress("Preparing decryption samples", 0, decrypt_sample_count);
     sleep_ms(0).await;
     for index in 0..decrypt_pool_len {
-        let mut chunk_ciphertext = Vec::with_capacity(CHUNK_SIZE + 16);
+        let mut chunk_ciphertext = Vec::with_capacity(chunk_size + 16);
         cipher.encrypt_chunk(
             &key,
             &nonce,
@@ -88,40 +119,77 @@ async fn benchmark_cipher(
             &mut chunk_ciphertext,
         )?;
         encrypted_pool.push(chunk_ciphertext);
-        if (index + 1) % 64 == 0 && index + 1 < decrypt_pool_len {
-            progress("Preparing decryption samples", index + 1, decrypt_pool_len);
+        if (index + 1) % progress_interval == 0 && index + 1 < decrypt_sample_count {
+            progress(
+                "Preparing decryption samples",
+                index + 1,
+                decrypt_sample_count,
+            );
             sleep_ms(0).await;
         }
     }
-    progress(
-        "Preparing decryption samples",
-        decrypt_pool_len,
-        decrypt_pool_len,
-    );
+    let final_ciphertext = if has_partial_last {
+        let mut chunk_ciphertext = Vec::with_capacity(last_chunk_len + 16);
+        cipher.encrypt_chunk(
+            &key,
+            &nonce,
+            0,
+            &plaintext[..last_chunk_len],
+            &mut chunk_ciphertext,
+        )?;
+        progress(
+            "Preparing decryption samples",
+            decrypt_sample_count,
+            decrypt_sample_count,
+        );
+        Some(chunk_ciphertext)
+    } else {
+        progress(
+            "Preparing decryption samples",
+            decrypt_pool_len,
+            decrypt_pool_len,
+        );
+        None
+    };
 
-    let mut decrypted_chunk = Vec::with_capacity(CHUNK_SIZE);
+    let mut decrypted_chunk = Vec::with_capacity(chunk_size);
     let mut decrypt_paused_ms = 0.0;
     progress("Decrypting", 0, chunk_count);
     sleep_ms(0).await;
     let decrypt_start = now_ms()?;
     for index in 0..chunk_count {
-        let pool_index = index % decrypt_pool_len;
-        let chunk_ciphertext = &encrypted_pool[pool_index];
-        cipher.decrypt_chunk(
-            &key,
-            &nonce,
-            pool_index as u32,
-            chunk_ciphertext,
-            &mut decrypted_chunk,
-        )?;
-        if decrypted_chunk != plaintext {
-            return Err(format!(
-                "{} decryption did not match the input",
-                cipher_name(cipher)
-            ));
-        }
         decrypted_chunk.clear();
-        if (index + 1) % 64 == 0 && index + 1 < chunk_count {
+        if has_partial_last && index + 1 == chunk_count {
+            let ciphertext = final_ciphertext
+                .as_deref()
+                .ok_or_else(|| format!("{} final chunk sample is missing", cipher_name(cipher)))?;
+            cipher.decrypt_chunk(&key, &nonce, 0, ciphertext, &mut decrypted_chunk)?;
+            if decrypted_chunk.as_slice() != &plaintext[..last_chunk_len] {
+                return Err(format!(
+                    "{} decryption did not match the input",
+                    cipher_name(cipher)
+                ));
+            }
+        } else {
+            let pool_index = index % decrypt_pool_len;
+            let ciphertext = encrypted_pool
+                .get(pool_index)
+                .ok_or_else(|| format!("{} decryption sample is missing", cipher_name(cipher)))?;
+            cipher.decrypt_chunk(
+                &key,
+                &nonce,
+                pool_index as u32,
+                ciphertext,
+                &mut decrypted_chunk,
+            )?;
+            if decrypted_chunk.as_slice() != plaintext.as_slice() {
+                return Err(format!(
+                    "{} decryption did not match the input",
+                    cipher_name(cipher)
+                ));
+            }
+        }
+        if (index + 1) % progress_interval == 0 && index + 1 < chunk_count {
             let pause_start = now_ms()?;
             progress("Decrypting", index + 1, chunk_count);
             sleep_ms(0).await;
@@ -149,9 +217,10 @@ fn cipher_name(cipher: ContentCipherKind) -> &'static str {
 #[component]
 pub fn benchmark_view() -> Element {
     let mut size_mib = use_signal(|| 8usize);
+    let mut chunk_kib = use_signal(|| DEFAULT_CHUNK_KIB);
     let mut running = use_signal(|| false);
     let mut progress = use_signal(|| None::<BenchmarkProgress>);
-    let mut results = use_signal(|| None::<Vec<CipherResult>>);
+    let mut results = use_signal(|| None::<BenchmarkReport>);
     let mut error = use_signal(|| None::<String>);
 
     let run = move |_| {
@@ -159,6 +228,7 @@ pub fn benchmark_view() -> Element {
             return;
         }
         let bytes = *size_mib.read() * MIB;
+        let chunk_size = *chunk_kib.read() * KIB;
         running.set(true);
         results.set(None);
         error.set(None);
@@ -166,6 +236,7 @@ pub fn benchmark_view() -> Element {
             step: 0,
             phase: "Preparing benchmark",
             cipher: "Both ciphers".to_string(),
+            chunk_size,
             completed_chunks: 0,
             total_chunks: 1,
         }));
@@ -180,7 +251,7 @@ pub fn benchmark_view() -> Element {
             {
                 let label = cipher_name(cipher).to_string();
                 let mut progress_signal = progress;
-                match benchmark_cipher(cipher, bytes, move |phase, completed, total| {
+                match benchmark_cipher(cipher, bytes, chunk_size, move |phase, completed, total| {
                     let step = if phase == "Encrypting" {
                         cipher_index * 2 + 1
                     } else {
@@ -190,6 +261,7 @@ pub fn benchmark_view() -> Element {
                         step,
                         phase,
                         cipher: label.clone(),
+                        chunk_size,
                         completed_chunks: completed,
                         total_chunks: total,
                     }));
@@ -205,14 +277,25 @@ pub fn benchmark_view() -> Element {
                     }
                 }
             }
-            results.set(Some(measured));
+            results.set(Some(BenchmarkReport {
+                bytes,
+                chunk_size,
+                rows: measured,
+            }));
             progress.set(None);
             running.set(false);
         });
     };
 
     let size_buttons = [1usize, 8, 64, 256, 1024];
-    let raw_results = results.read().clone().unwrap_or_default();
+    let chunk_size_buttons = [4usize, 16, 64, 256, 1024];
+    let selected_chunk_size = *chunk_kib.read() * KIB;
+    let selected_chunk_label = chunk_size_label(selected_chunk_size);
+    let report = results.read().clone();
+    let raw_results = report
+        .as_ref()
+        .map(|report| report.rows.clone())
+        .unwrap_or_default();
     let max_rate = raw_results
         .iter()
         .map(|row| row.encrypt_mib_s.max(row.decrypt_mib_s))
@@ -228,6 +311,14 @@ pub fn benchmark_view() -> Element {
             (row, width)
         })
         .collect();
+    let result_note = report.as_ref().map(|report| {
+        format!(
+            "{} MiB tested in {} chunks of {}. These results describe this browser and device. The benchmark does not upload data or contact the server.",
+            report.bytes / MIB,
+            report.bytes.div_ceil(report.chunk_size),
+            chunk_size_label(report.chunk_size)
+        )
+    });
     let current_progress = progress.read().clone();
 
     rsx! {
@@ -243,16 +334,32 @@ pub fn benchmark_view() -> Element {
             section {
                 class: "border border-border bg-surface rounded-xl p-5 sm:p-7 mb-7",
                 div { class: "flex flex-col sm:flex-row sm:items-end sm:justify-between gap-5",
-                    div {
-                        p { class: "text-sm text-text-secondary mb-3", "Data size" }
-                        div { class: "flex flex-wrap gap-2", role: "group", aria_label: "Benchmark data size",
-                            for size in size_buttons {
-                                button {
-                                    class: if *size_mib.read() == size { "px-4 py-2 rounded-lg bg-accent text-bg font-semibold" } else { "px-4 py-2 rounded-lg border border-border text-text-secondary hover:text-text hover:border-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" },
-                                    disabled: *running.read(),
-                                    aria_pressed: (*size_mib.read() == size).to_string(),
-                                    onclick: move |_| size_mib.set(size),
-                                    if size == 1024 { "1 GiB" } else { "{size} MiB" }
+                    div { class: "flex flex-col gap-5",
+                        div {
+                            p { class: "text-sm text-text-secondary mb-3", "Data size" }
+                            div { class: "flex flex-wrap gap-2", role: "group", aria_label: "Benchmark data size",
+                                for size in size_buttons {
+                                    button {
+                                        class: if *size_mib.read() == size { "px-4 py-2 rounded-lg bg-accent text-bg font-semibold" } else { "px-4 py-2 rounded-lg border border-border text-text-secondary hover:text-text hover:border-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" },
+                                        disabled: *running.read(),
+                                        aria_pressed: (*size_mib.read() == size).to_string(),
+                                        onclick: move |_| size_mib.set(size),
+                                        if size == 1024 { "1 GiB" } else { "{size} MiB" }
+                                    }
+                                }
+                            }
+                        }
+                        div {
+                            p { class: "text-sm text-text-secondary mb-3", "Chunk size" }
+                            div { class: "flex flex-wrap gap-2", role: "group", aria_label: "Benchmark chunk size",
+                                for size in chunk_size_buttons {
+                                    button {
+                                        class: if *chunk_kib.read() == size { "px-4 py-2 rounded-lg bg-accent text-bg font-semibold" } else { "px-4 py-2 rounded-lg border border-border text-text-secondary hover:text-text hover:border-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" },
+                                        disabled: *running.read(),
+                                        aria_pressed: (*chunk_kib.read() == size).to_string(),
+                                        onclick: move |_| chunk_kib.set(size),
+                                        if size == 1024 { "1 MiB" } else { "{size} KiB" }
+                                    }
                                 }
                             }
                         }
@@ -264,7 +371,7 @@ pub fn benchmark_view() -> Element {
                         if *running.read() { "Running…" } else { "Run benchmark" }
                     }
                 }
-                p { class: "mt-5 text-xs leading-relaxed text-text-secondary", "Runs encrypt and decrypt over 64 KiB chunks, verifies decrypted bytes, and reports MiB/s. A single reusable chunk is used, so large sizes do not need a matching amount of memory. Timer pauses for UI updates are excluded. This measures cipher throughput; browser file reads, full-paste buffering, and network upload are not included." }
+                p { class: "mt-5 text-xs leading-relaxed text-text-secondary", "Runs encrypt and decrypt over {selected_chunk_label} chunks, verifies decrypted bytes, and reports MiB/s. One reusable plaintext buffer and a bounded decrypt sample pool keep memory use independent of data size. Timer pauses for UI updates are excluded. This measures cipher throughput; browser file reads, full-paste buffering, and network upload are not included." }
             }
 
             if let Some(current) = current_progress.as_ref() {
@@ -274,8 +381,11 @@ pub fn benchmark_view() -> Element {
                     } else {
                         current.completed_chunks as f64 / current.total_chunks as f64 * 100.0
                     };
-                    let completed_mib = current.completed_chunks * CHUNK_SIZE / MIB;
-                    let total_mib = (current.total_chunks * CHUNK_SIZE).min(*size_mib.read() * MIB) / MIB;
+                    let total_bytes = *size_mib.read() * MIB;
+                    let completed_mib = (current.completed_chunks * current.chunk_size)
+                        .min(total_bytes)
+                        / MIB;
+                    let total_mib = total_bytes / MIB;
                     rsx! {
                         div {
                             class: "fixed bottom-4 right-4 z-50 w-[calc(100vw-2rem)] max-w-sm rounded-xl border border-border bg-surface p-4 shadow-2xl",
@@ -334,7 +444,9 @@ pub fn benchmark_view() -> Element {
                             }
                         }
                     }
-                    p { class: "px-5 py-4 border-t border-border text-xs text-text-secondary", "These results describe this browser and device. The benchmark does not upload data or contact the server." }
+                    if let Some(note) = result_note.as_ref() {
+                        p { class: "px-5 py-4 border-t border-border text-xs text-text-secondary", "{note}" }
+                    }
                 }
             } else if !*running.read() && error.read().is_none() {
                 p { class: "text-sm text-text-secondary", "Choose a data size and run the test to see local results." }

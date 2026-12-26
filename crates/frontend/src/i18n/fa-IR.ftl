@@ -298,6 +298,7 @@ cli-get = دریافت: cli get <id> [-o output]
 cli-passwd = تغییر رمز عبور: cli passwd <id>
 cli-account = حساب: mitsuzo account register | account login | account import
 cli-config = پیکربندی: mitsuzo config set base-url https://your-server.example | config show | config unset base-url
+cli-benchmark = سنجش کارایی: mitsuzo benchmark [--size-mib N] [--chunk-size-kib N]
 docs-accounts-title = حساب‌ها و ارسال به کاربر
 docs-accounts-desc = حساب‌های Mitsuzo هویت‌های zero-knowledge هستند. عبارت بازیابی BIP39 به‌صورت قطعی کلید حساب X25519 و کلید بازگشایی X-Wing را مشتق می‌کند. سرور کلیدهای عمومی و نام نمایشی را ذخیره می‌کند؛ کلیدهای خصوصی با رمز حساب محافظت شده و روی دستگاه می‌مانند.
 docs-accounts-item1 = عبارت بازیابی شما تنها نسخه پشتیبان است — هرکسی به آن دسترسی داشته باشد، حساب شما را کنترل می‌کند. آن را یادداشت کنید.

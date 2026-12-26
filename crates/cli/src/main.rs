@@ -30,6 +30,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
+mod benchmark;
+
 #[derive(Deserialize, Serialize, Default)]
 #[serde(default)]
 struct Config {
@@ -92,6 +94,21 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
+    },
+    /// Measure local content cipher throughput without contacting a server.
+    Benchmark {
+        /// Total data to process in MiB.
+        #[arg(long, alias = "size", default_value_t = 8)]
+        size_mib: u64,
+        /// Chunk size in KiB.
+        #[arg(long, alias = "chunk-size", default_value_t = 64)]
+        chunk_size_kib: u64,
+        /// Cipher to benchmark. Omit to measure both.
+        #[arg(long, value_enum)]
+        cipher: Option<ContentCipher>,
+        /// Worker threads. Defaults to all available CPU cores.
+        #[arg(long)]
+        threads: Option<usize>,
     },
 }
 
@@ -952,6 +969,23 @@ async fn main() -> eyre::Result<()> {
     if let Commands::Config { action } = &cli.command {
         return handle_config_command(action);
     }
+    if let Commands::Benchmark {
+        size_mib,
+        chunk_size_kib,
+        cipher,
+        threads,
+    } = &cli.command
+    {
+        let ciphers: Vec<ContentCipherKind> = match cipher {
+            Some(ContentCipher::Chacha) => vec![ContentCipherKind::ChaCha20Poly1305],
+            Some(ContentCipher::Xchacha) => vec![ContentCipherKind::XChaCha20Poly1305],
+            None => vec![
+                ContentCipherKind::ChaCha20Poly1305,
+                ContentCipherKind::XChaCha20Poly1305,
+            ],
+        };
+        return benchmark::run(*size_mib, *chunk_size_kib, *threads, &ciphers);
+    }
     let config = load_config()?;
     let client = Client::builder()
         .timeout(Duration::from_secs(300))
@@ -1740,6 +1774,9 @@ async fn main() -> eyre::Result<()> {
             }
         }
         Commands::Config { .. } => unreachable!("config commands are handled before client setup"),
+        Commands::Benchmark { .. } => {
+            unreachable!("benchmark commands are handled before client setup")
+        }
     }
 
     Ok(())

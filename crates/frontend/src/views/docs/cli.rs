@@ -21,6 +21,7 @@ pub fn cli_section() -> Element {
                 p { {t!("cli-passwd")} }
                 p { {t!("cli-account")} }
                 p { {t!("cli-config")} }
+                p { {t!("cli-benchmark")} }
             }
             p {
                 class: "text-muted text-sm mt-2",
