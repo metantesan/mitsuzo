@@ -5,6 +5,7 @@ members = [
     "crates/frontend",
     "crates/types",
     "crates/core",
+    "crates/bundle",
     "crates/migration",
 ]
 resolver = "2"
@@ -19,6 +20,7 @@ repository = "https://github.com/metantesan/mitsuzo"
 [workspace.dependencies]
 mitsuzo-types = { path = "crates/types" }
 mitsuzo-core = { path = "crates/core" }
+mitsuzo-bundle = { path = "crates/bundle" }
 
 base64 = "0.23"
 bitcode = { version = "0.6.7", features = ["serde"] }
@@ -78,6 +80,7 @@ bip39 = { version = "3", default-features = false, features = ["std"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 include_dir = "0.7.4"
 mime_guess = "2"
+zstd = { version = "0.13", default-features = false }
 uuid = { version = "1", features = ["v7"] }
 
 [profile.release]

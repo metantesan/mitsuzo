@@ -1,0 +1,16 @@
+[package]
+name = "mitsuzo-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bitcode.workspace = true
+mitsuzo-core = { workspace = true }
+mitsuzo-types = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true
