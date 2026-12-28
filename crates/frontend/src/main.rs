@@ -111,13 +111,10 @@ fn app() -> Element {
     let mut stats: Signal<Option<GetStatsResponse>> = use_signal(|| None);
     use_context_provider(|| stats);
 
-    // Set the document title with a direct DOM call. Dioxus's document::Title
-    // goes through `new Function()`, which the release CSP blocks.
-    use_hook(|| {
-        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-            document.set_title("Mitsuzo — Private encrypted sharing");
-        }
-    });
+    // Install document head metadata and the stylesheet with direct DOM calls.
+    // Dioxus's document elements evaluate JavaScript through `new Function()`,
+    // which the release CSP blocks.
+    use_hook(install_document_head);
 
     use_future(move || async move {
         let result = do_xhr_get(&format!("{}/api/paste/stats", BASE_URL), vec![], |_, _| {}).await;
@@ -132,30 +129,58 @@ fn app() -> Element {
     });
 
     rsx! {
-        document::Meta {
-            name: "description",
-            content: "Send secrets and files privately. Mitsuzo encrypts in your browser or CLI before upload, then expires or burns the share. Open source and self-hostable."
-        }
-        document::Meta { name: "theme-color", content: "#0a0a10" }
-        document::Meta { property: "og:type", content: "website" }
-        document::Meta { property: "og:title", content: "Mitsuzo — Private encrypted sharing" }
-        document::Meta {
-            property: "og:description",
-            content: "Send secrets and files privately. Encrypt before upload, set an expiry, and keep the plaintext off the server."
-        }
-        document::Meta { name: "twitter:card", content: "summary" }
-        document::Meta { name: "twitter:title", content: "Mitsuzo — Private encrypted sharing" }
-        document::Meta {
-            name: "twitter:description",
-            content: "Encrypt secrets and files before upload. No account required; open source and self-hostable."
-        }
-        document::Link { rel: "preconnect", href: "https://fonts.googleapis.com" }
-        document::Link { rel: "preconnect", href: "https://fonts.gstatic.com", crossorigin: "anonymous" }
-        document::Link {
-            rel: "stylesheet",
-            href: "https://fonts.googleapis.com/css2?family=Karla:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap"
-        }
-        document::Stylesheet { href: asset!("assets/tailwind.css") }
         Router::<Route> {}
+    }
+}
+
+fn install_document_head() {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    document.set_title("Mitsuzo — Private encrypted sharing");
+    let Some(head) = document.head() else {
+        return;
+    };
+    let metas = [
+        (
+            "name",
+            "description",
+            "Send secrets and files privately. Mitsuzo encrypts in your browser or CLI before upload, then expires or burns the share. Open source and self-hostable.",
+        ),
+        ("name", "theme-color", "#0a0a10"),
+        ("property", "og:type", "website"),
+        (
+            "property",
+            "og:title",
+            "Mitsuzo — Private encrypted sharing",
+        ),
+        (
+            "property",
+            "og:description",
+            "Send secrets and files privately. Encrypt before upload, set an expiry, and keep the plaintext off the server.",
+        ),
+        ("name", "twitter:card", "summary"),
+        (
+            "name",
+            "twitter:title",
+            "Mitsuzo — Private encrypted sharing",
+        ),
+        (
+            "name",
+            "twitter:description",
+            "Encrypt secrets and files before upload. No account required; open source and self-hostable.",
+        ),
+    ];
+    for (attribute, key, content) in metas {
+        if let Ok(element) = document.create_element("meta") {
+            let _ = element.set_attribute(attribute, key);
+            let _ = element.set_attribute("content", content);
+            let _ = head.append_child(&element);
+        }
+    }
+    if let Ok(link) = document.create_element("link") {
+        let _ = link.set_attribute("rel", "stylesheet");
+        let _ = link.set_attribute("href", &asset!("assets/tailwind.css").to_string());
+        let _ = head.append_child(&link);
     }
 }
