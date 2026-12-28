@@ -3,12 +3,19 @@ use crate::account::{
     AccountSession, RecipientEphemeral, solve_account_challenge, unlock_local_account, use_account,
     use_recipient_ephemerals,
 };
+use crate::bundle_web::{
+    ExtractCallbacks, TarStream, extract_v2_stream, fetch_stream, read_all_remaining,
+    read_frame_from_stream,
+};
 use crate::components::PopupContext;
 use crate::sanitize_id;
-use crate::utils::{copy_to_clipboard, do_xhr_get, do_xhr_post, do_xhr_post_headers, sleep_ms};
+use crate::utils::{
+    XhrResponse, copy_to_clipboard, do_xhr_get, do_xhr_post, do_xhr_post_headers, sleep_ms,
+};
 use base64::{Engine as _, engine::general_purpose};
 use dioxus::prelude::*;
 use dioxus_i18n::t;
+use mitsuzo_bundle::{BundleKind, BundleManifest, decode_manifest, encode_manifest};
 use mitsuzo_core::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, compute_burn_receipt,
     compute_password_hash, derive_keys, encrypt_setup, get_chunk_bounds, get_plaintext_size,
@@ -18,14 +25,30 @@ use mitsuzo_core::{
 };
 use mitsuzo_types::{
     BLAKE3_COMMITMENT_CIPHERTEXT_LEN, ChangePasswordRequest, DataType, FailedAttempt,
-    GetPasteHeader, GetSaltResponse, KeyEnvelope, PasteAuthMode, RecipientAuthChallenge,
-    blake3_metadata_binding, split_paste_frame_with_nonce,
+    GetPasteHeader, GetPasteV2Header, GetSaltResponse, KeyEnvelope, PasteAuthMode,
+    RecipientAuthChallenge, VersionedPasteFrame, blake3_metadata_binding,
+    split_paste_frame_with_nonce, split_versioned_paste_frame,
 };
 use wasm_bindgen::JsCast;
 use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url, js_sys};
 use zeroize::Zeroize;
 
 const PROGRESS_DEBOUNCE_MS: f64 = 100.0;
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 fn now_ms() -> f64 {
     web_sys::window()
@@ -97,6 +120,22 @@ pub struct PasteContent {
     pub filename: Option<String>,
     pub content_type: Option<String>,
     pub allow_download: bool,
+    pub bundle: Option<BundleViewState>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum BundleAuthState {
+    Password { password_hash: [u8; 32] },
+    Recipient(RecipientKey),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct BundleViewState {
+    pub manifest: BundleManifest,
+    pub header: GetPasteV2Header,
+    pub manifest_hash: [u8; 32],
+    pub content_key: [u8; 32],
+    pub auth: BundleAuthState,
 }
 
 #[derive(Clone, Debug)]
@@ -107,8 +146,8 @@ pub struct ProgressState {
 
 /// Key material for recipient-mode decryption: either a logged-in account
 /// scalar or the sender's ephemeral key for this paste.
-#[derive(Clone, Copy)]
-struct RecipientKey {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecipientKey {
     kid: [u8; 32],
     legacy_kid: [u8; 32],
     scalar: [u8; 32],
@@ -129,6 +168,454 @@ impl RecipientKey {
             })
         } else {
             None
+        }
+    }
+}
+
+fn open_v2_bundle(
+    header: &GetPasteV2Header,
+    password_kek: Option<&[u8; 32]>,
+    recipient: Option<&RecipientKey>,
+) -> Result<([u8; 32], BundleManifest, [u8; 32]), String> {
+    let cek = if let Some(kek) = password_kek {
+        let envelope = header
+            .key
+            .as_ref()
+            .ok_or_else(|| "Missing wrapped content key".to_string())?;
+        unwrap_content_key(&envelope.wrapped_key, &envelope.wrap_nonce, kek)?
+    } else if let Some(key) = recipient {
+        let envelope = header
+            .recipient
+            .as_ref()
+            .ok_or_else(|| "Missing recipient envelope".to_string())?;
+        if let Some(kem_ciphertext) = header.xwing_ciphertext.as_ref() {
+            match key.xwing_shared_secret {
+                Some(shared_secret) => open_content_key_for_xwing_shared(
+                    &shared_secret,
+                    &envelope.nonce,
+                    &envelope.sealed_cek,
+                )?,
+                None if key.uses_xwing_account_key => open_content_key_for_xwing_account(
+                    &key.scalar,
+                    kem_ciphertext,
+                    &envelope.nonce,
+                    &envelope.sealed_cek,
+                )?,
+                None => open_content_key_for_legacy_xwing(
+                    &key.scalar,
+                    kem_ciphertext,
+                    &envelope.nonce,
+                    &envelope.sealed_cek,
+                )?,
+            }
+        } else {
+            let peer = key
+                .sender_recipient_pub
+                .as_ref()
+                .unwrap_or(&envelope.ephemeral_pub);
+            open_content_key_for_recipient(
+                &key.scalar,
+                peer,
+                &envelope.nonce,
+                &envelope.sealed_cek,
+            )?
+        }
+    } else {
+        return Err("Missing key material".to_string());
+    };
+    let metadata = mitsuzo_core::decrypt_metadata(&cek, &header.encrypted_metadata)?;
+    let manifest = decode_manifest(&metadata).map_err(|error| error.to_string())?;
+    let encoded = encode_manifest(&manifest).map_err(|error| error.to_string())?;
+    let manifest_hash =
+        mitsuzo_core::blake3_digest(&encoded).map_err(|error| format!("BLAKE3 failed: {error}"))?;
+    Ok((cek, manifest, manifest_hash))
+}
+
+async fn bundle_auth_headers(
+    id: &str,
+    auth: &BundleAuthState,
+) -> Result<Vec<(String, String)>, String> {
+    match auth {
+        BundleAuthState::Password { password_hash } => Ok(vec![(
+            "X-Password-Hash".to_string(),
+            general_purpose::STANDARD.encode(password_hash),
+        )]),
+        BundleAuthState::Recipient(key) => {
+            let challenge_resp = do_xhr_get(
+                &format!("{}/api/paste/{}/challenge", BASE_URL, id),
+                vec![],
+                |_, _| {},
+            )
+            .await?;
+            if !(200..300).contains(&challenge_resp.status) {
+                return Err(format!(
+                    "Failed to fetch challenge: {}",
+                    challenge_resp.status
+                ));
+            }
+            let challenge: RecipientAuthChallenge = challenge_resp
+                .body
+                .as_ref()
+                .and_then(|body| bitcode::decode(body).ok())
+                .ok_or_else(|| "Invalid challenge response".to_string())?;
+            let response = solve_account_challenge(&key.scalar, &challenge.challenge)?;
+            let proof = format!(
+                "{}:{}",
+                to_hex(&key.kid[..20]),
+                general_purpose::STANDARD.encode(response)
+            );
+            Ok(vec![("X-Account-Proof".to_string(), proof)])
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_v2_bundle(
+    current_id: &str,
+    header: GetPasteV2Header,
+    reader: web_sys::ReadableStreamDefaultReader,
+    mut pending: Vec<u8>,
+    cek: [u8; 32],
+    manifest: BundleManifest,
+    manifest_hash: [u8; 32],
+    auth: BundleAuthState,
+    password_hash: Option<[u8; 32]>,
+    mut popup_ctx: Signal<PopupContext>,
+    mut try_count: Signal<Option<u32>>,
+    mut ttl: Signal<Option<u64>>,
+    mut progress: Signal<Option<ProgressState>>,
+    mut paste_content: Signal<Option<PasteContent>>,
+    mut burn_after_read: Signal<bool>,
+    mut content_key: Signal<Option<[u8; 32]>>,
+    mut old_password_hash: Option<Signal<Option<[u8; 32]>>>,
+    mut can_change_password: Signal<bool>,
+    mut recipient_session: Signal<Option<RecipientKey>>,
+) {
+    if header.id != current_id {
+        popup_ctx.write().show_error(t!(
+            "error-decryption-failed",
+            error: "Paste ID does not match the requested paste"
+        ));
+        progress.set(None);
+        return;
+    }
+    content_key.set(Some(cek));
+    try_count.set(Some(header.try_count));
+    ttl.set(Some(header.ttl));
+    burn_after_read.set(header.burn_after_read);
+    if let Some(hash) = password_hash
+        && let Some(signal) = old_password_hash.as_mut()
+    {
+        signal.set(Some(hash));
+    }
+    can_change_password.set(password_hash.is_some() && !header.burn_after_read);
+    if let BundleAuthState::Recipient(key) = auth.clone() {
+        recipient_session.set(Some(key));
+    }
+    let single = manifest.kind == BundleKind::Text || manifest.files.len() == 1;
+    if !single {
+        paste_content.set(Some(PasteContent {
+            bytes: Vec::new(),
+            data_type: DataType::Bundle,
+            filename: None,
+            content_type: None,
+            allow_download: header.allow_download,
+            bundle: Some(BundleViewState {
+                manifest,
+                header,
+                manifest_hash,
+                content_key: cek,
+                auth,
+            }),
+        }));
+        progress.set(None);
+        return;
+    }
+    let file = manifest.files.first().cloned();
+    let Some(file) = file else {
+        popup_ctx.write().show_error(t!(
+            "error-decryption-failed",
+            error: "Bundle manifest has no files"
+        ));
+        progress.set(None);
+        return;
+    };
+    let mut bytes = Vec::new();
+    let mut last_progress_ms = now_ms();
+    let mut progress_signal = progress;
+    let mut callbacks = ExtractCallbacks {
+        on_chunk: &mut |_index, _offset, data| {
+            bytes.extend_from_slice(data);
+            Ok(())
+        },
+        on_progress: &mut |loaded, total| {
+            let current_ms = now_ms();
+            if current_ms - last_progress_ms >= PROGRESS_DEBOUNCE_MS || loaded == total {
+                last_progress_ms = current_ms;
+                let percent = if total == 0 {
+                    100.0
+                } else {
+                    loaded as f32 / total as f32 * 100.0
+                };
+                progress_signal.set(Some(ProgressState {
+                    status: format!(
+                        "{} · {:.1} / {:.1} MiB",
+                        t!("progress-decrypting-percent", percent: format!("{percent:.0}")),
+                        loaded as f32 / 1_048_576.0,
+                        total as f32 / 1_048_576.0
+                    ),
+                    progress: percent,
+                }));
+            }
+        },
+    };
+    progress.set(Some(ProgressState {
+        status: t!("progress-downloading-content"),
+        progress: 0.0,
+    }));
+    let result = extract_v2_stream(
+        &reader,
+        &mut pending,
+        &header,
+        &manifest,
+        &manifest_hash,
+        &cek,
+        Some(&file.path),
+        &mut callbacks,
+    )
+    .await;
+    if let Err(error) = result {
+        popup_ctx
+            .write()
+            .show_error(t!("error-decryption-failed", error: error));
+        progress.set(None);
+        return;
+    }
+    if header.burn_after_read {
+        let receipt = compute_burn_receipt(&cek);
+        let burn_result = do_xhr_post(
+            &format!("{}/api/paste/{}/burn", BASE_URL, current_id),
+            receipt.to_vec(),
+            |_, _| {},
+        )
+        .await;
+        match burn_result {
+            Ok(response) if (200..300).contains(&response.status) => {
+                popup_ctx.write().show_error(t!("burn-complete"));
+            }
+            Ok(response) if response.status == 410 => {}
+            _ => {}
+        }
+        can_change_password.set(false);
+    }
+    let data_type = if manifest.kind == BundleKind::Text {
+        DataType::Text
+    } else {
+        DataType::File
+    };
+    let filename = if data_type == DataType::Text {
+        None
+    } else {
+        Some(
+            file.path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.path)
+                .to_string(),
+        )
+    };
+    paste_content.set(Some(PasteContent {
+        bytes,
+        data_type,
+        filename,
+        content_type: Some(file.content_type),
+        allow_download: header.allow_download,
+        bundle: None,
+    }));
+    progress.set(None);
+}
+
+fn download_blob_parts(
+    parts: Vec<Vec<u8>>,
+    default_name: &str,
+    content_type: &str,
+) -> Result<(), String> {
+    let array = js_sys::Array::new();
+    for part in parts {
+        let uint8_array = js_sys::Uint8Array::from(part.as_slice());
+        array.push(&uint8_array.into());
+    }
+    let props = BlobPropertyBag::new();
+    props.set_type(content_type);
+    let blob = Blob::new_with_u8_array_sequence_and_options(&array, &props)
+        .map_err(|e| format!("Failed to create blob: {:?}", e))?;
+    let url = Url::create_object_url_with_blob(&blob)
+        .map_err(|e| format!("Failed to create object URL: {:?}", e))?;
+    let window = web_sys::window().ok_or("Failed to get browser window")?;
+    let document = window.document().ok_or("Failed to get document")?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|e| format!("Failed to create anchor element: {:?}", e))?
+        .dyn_into::<HtmlAnchorElement>()
+        .map_err(|_| "Failed to convert to anchor element")?;
+    anchor.set_href(&url);
+    anchor.set_download(default_name);
+    anchor.click();
+    Url::revoke_object_url(&url).map_err(|e| format!("Failed to revoke object URL: {:?}", e))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_bundle_payload(
+    current_id: String,
+    state: BundleViewState,
+    only_file: Option<String>,
+    mut popup_ctx: Signal<PopupContext>,
+    mut progress: Signal<Option<ProgressState>>,
+    mut burn_after_read: Signal<bool>,
+) {
+    progress.set(Some(ProgressState {
+        status: t!("progress-downloading-content"),
+        progress: 0.0,
+    }));
+    let result: Result<(), String> = async {
+        let headers = bundle_auth_headers(&current_id, &state.auth).await?;
+        let fetch = fetch_stream(
+            &format!("{}/api/paste/{}/data", BASE_URL, current_id),
+            &headers,
+        )
+        .await?;
+        if !(200..300).contains(&fetch.status) {
+            return Err(format!("HTTP {}", fetch.status));
+        }
+        let mut pending = Vec::new();
+        let frame_bytes = read_frame_from_stream(&fetch.reader, &mut pending).await?;
+        let header =
+            match split_versioned_paste_frame(&frame_bytes).map_err(|error| error.to_string())? {
+                VersionedPasteFrame::V2 { header, .. } => header,
+                VersionedPasteFrame::Legacy { .. } => {
+                    return Err("Paste format changed".to_string());
+                }
+            };
+        if header.id != current_id
+            || header.encrypted_metadata != state.header.encrypted_metadata
+            || header.nonce != state.header.nonce
+            || header.cipher != state.header.cipher
+        {
+            return Err("Paste metadata changed".to_string());
+        }
+        let mut last_progress_ms = now_ms();
+        let mut progress_signal = progress;
+        let mut on_progress = |loaded: u64, total: u64| {
+            let current_ms = now_ms();
+            if current_ms - last_progress_ms >= PROGRESS_DEBOUNCE_MS || loaded == total {
+                last_progress_ms = current_ms;
+                let percent = if total == 0 {
+                    100.0
+                } else {
+                    loaded as f32 / total as f32 * 100.0
+                };
+                progress_signal.set(Some(ProgressState {
+                    status: format!(
+                        "{} · {:.1} / {:.1} MiB",
+                        t!("progress-decrypting-percent", percent: format!("{percent:.0}")),
+                        loaded as f32 / 1_048_576.0,
+                        total as f32 / 1_048_576.0
+                    ),
+                    progress: percent,
+                }));
+            }
+        };
+        if let Some(path) = only_file.as_deref() {
+            let file = state
+                .manifest
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .ok_or_else(|| "File not found in bundle".to_string())?;
+            let mut bytes = Vec::new();
+            let mut on_chunk = |_index: usize, _offset: u64, data: &[u8]| -> Result<(), String> {
+                bytes.extend_from_slice(data);
+                Ok(())
+            };
+            let mut callbacks = ExtractCallbacks {
+                on_chunk: &mut on_chunk,
+                on_progress: &mut on_progress,
+            };
+            extract_v2_stream(
+                &fetch.reader,
+                &mut pending,
+                &header,
+                &state.manifest,
+                &state.manifest_hash,
+                &state.content_key,
+                Some(path),
+                &mut callbacks,
+            )
+            .await?;
+            let filename = file
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.path)
+                .to_string();
+            download_file(bytes, filename, Some(file.content_type.clone()))?;
+        } else {
+            let mut tar = TarStream::new(&state.manifest);
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            let mut on_chunk = |index: usize, _offset: u64, data: &[u8]| -> Result<(), String> {
+                tar.on_chunk(index, data, &mut |piece| {
+                    parts.push(piece);
+                    Ok(())
+                })
+            };
+            let mut callbacks = ExtractCallbacks {
+                on_chunk: &mut on_chunk,
+                on_progress: &mut on_progress,
+            };
+            extract_v2_stream(
+                &fetch.reader,
+                &mut pending,
+                &header,
+                &state.manifest,
+                &state.manifest_hash,
+                &state.content_key,
+                None,
+                &mut callbacks,
+            )
+            .await?;
+            tar.finish(&mut |piece| {
+                parts.push(piece);
+                Ok(())
+            })?;
+            download_blob_parts(
+                parts,
+                &format!("paste_{current_id}.tar"),
+                "application/x-tar",
+            )?;
+        }
+        if header.burn_after_read {
+            let receipt = compute_burn_receipt(&state.content_key);
+            let response = do_xhr_post(
+                &format!("{}/api/paste/{}/burn", BASE_URL, current_id),
+                receipt.to_vec(),
+                |_, _| {},
+            )
+            .await?;
+            if (200..300).contains(&response.status) {
+                burn_after_read.set(true);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => progress.set(None),
+        Err(error) => {
+            popup_ctx
+                .write()
+                .show_error(t!("error-decryption-failed", error: error.to_string()));
+            progress.set(None);
         }
     }
 }
@@ -485,7 +972,7 @@ pub fn paste_view(id: String) -> Element {
 
             {
                 match &*paste_content.read() {
-                    Some(PasteContent { bytes, data_type, filename, content_type, allow_download }) => {
+                    Some(PasteContent { bytes, data_type, filename, content_type, allow_download, bundle }) => {
                         let id = paste_id_state.read().clone();
                         let origin = web_sys::window()
                             .and_then(|w| w.location().origin().ok())
@@ -665,6 +1152,138 @@ pub fn paste_view(id: String) -> Element {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                            },
+                            DataType::Bundle => {
+                                let owned_id = id.clone();
+                                let owned_url = paste_url.clone();
+                                if let Some(state) = bundle.clone() {
+                                    let manifest = &state.manifest;
+                                    let mut dirs = std::collections::BTreeSet::new();
+                                    for directory in &manifest.directories {
+                                        dirs.insert(directory.clone());
+                                    }
+                                    for file in &manifest.files {
+                                        let mut cursor = 0usize;
+                                        while let Some(position) = file.path[cursor..].find('/') {
+                                            let end = cursor + position;
+                                            dirs.insert(file.path[..end].to_string());
+                                            cursor = end + 1;
+                                        }
+                                    }
+                                    let mut entries: Vec<(String, bool, u64, String)> = dirs
+                                        .into_iter()
+                                        .map(|directory| (format!("{directory}/"), true, 0, String::new()))
+                                        .collect();
+                                    entries.extend(manifest.files.iter().map(|file| {
+                                        (
+                                            file.path.clone(),
+                                            false,
+                                            file.size,
+                                            file.content_type.clone(),
+                                        )
+                                    }));
+                                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                                    let total_size = manifest.total_uncompressed_size;
+                                    let file_count = manifest.files.len();
+                                    rsx! {
+                                        div {
+                                            class: "bg-surface p-6 rounded-lg shadow-lg",
+                                            h2 {
+                                                class: "text-xl font-semibold mb-2",
+                                                {t!("bundle-title")}
+                                            }
+                                            p {
+                                                class: "text-muted text-sm mb-4",
+                                                {t!("bundle-summary", id: id.clone(), files: file_count, size: format_size(total_size))}
+                                            }
+                                            div {
+                                                class: "bg-bg rounded-md p-3 mb-4 max-h-96 overflow-auto text-left",
+                                                for (path, is_dir, size, content_type) in entries {
+                                                    div {
+                                                        key: "{path}",
+                                                        class: format!("flex items-center justify-between gap-3 py-1 {}", if is_dir { "text-accent font-semibold" } else { "text-text-secondary" }),
+                                                        style: format!("padding-left: {}px", path.trim_end_matches('/').matches('/').count() * 16),
+                                                        if is_dir {
+                                                            span { "{path}" }
+                                                        } else {
+                                                            span { class: "truncate", "{path}" }
+                                                            div {
+                                                                class: "flex items-center gap-2 shrink-0",
+                                                                span { class: "text-xs text-muted", "{format_size(size)}" }
+                                                                if *allow_download {
+                                                                    button {
+                                                                        class: "px-2 py-1 bg-accent text-bg text-xs font-semibold rounded hover:bg-accent-hover",
+                                                                        onclick: {
+                                                                            let state = state.clone();
+                                                                            let current_id = owned_id.clone();
+                                                                            let path = path.clone();
+                                                                            move |_| {
+                                                                                spawn(download_bundle_payload(
+                                                                                    current_id.clone(),
+                                                                                    state.clone(),
+                                                                                    Some(path.clone()),
+                                                                                    popup_ctx,
+                                                                                    progress,
+                                                                                    burn_after_read,
+                                                                                ));
+                                                                            }
+                                                                        },
+                                                                        {t!("download-file")}
+                                                                    }
+                                                                }
+                                                                span { class: "hidden", "{content_type}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            div {
+                                                class: "flex justify-center gap-3 flex-wrap",
+                                                button {
+                                                    class: "px-6 py-3 bg-accent text-bg font-semibold rounded-lg hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 transition-all duration-200",
+                                                    onclick: {
+                                                        let url = owned_url.clone();
+                                                        move |_| {
+                                                            if let Err(e) = copy_to_clipboard(&url) {
+                                                                popup_ctx.write().show_error(&e);
+                                                            } else {
+                                                                popup_ctx.write().show_success(t!("copy-success"));
+                                                            }
+                                                        }
+                                                    },
+                                                    {t!("copy-clipboard")}
+                                                }
+                                                if *allow_download {
+                                                    button {
+                                                        class: "px-6 py-3 bg-success text-bg font-semibold rounded-lg hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 transition-all duration-200",
+                                                        onclick: {
+                                                            let state = state.clone();
+                                                            let current_id = owned_id.clone();
+                                                            move |_| {
+                                                                spawn(download_bundle_payload(
+                                                                    current_id.clone(),
+                                                                    state.clone(),
+                                                                    None,
+                                                                    popup_ctx,
+                                                                    progress,
+                                                                    burn_after_read,
+                                                                ));
+                                                            }
+                                                        },
+                                                        {t!("download-all")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    rsx! {
+                                        div {
+                                            class: "bg-surface p-6 rounded-lg text-center text-muted",
+                                            {t!("bundle-unavailable")}
                                         }
                                     }
                                 }
@@ -948,6 +1567,156 @@ async fn do_decrypt(
     let password_hash = compute_password_hash(&validation_key, &salt_bytes);
     let encoded_hash = general_purpose::STANDARD.encode(password_hash);
 
+    // Probe the frame with a tiny range request first. Protocol v2 pastes
+    // carry encrypted metadata and use the streaming bundle path; legacy
+    // pastes continue through the existing range-download code below.
+    let probe_headers = vec![
+        ("X-Password-Hash".to_string(), encoded_hash.clone()),
+        ("Range".to_string(), "bytes=0-0".to_string()),
+    ];
+    if let Ok(probe) = fetch_stream(
+        &format!("{}/api/paste/{}/data", BASE_URL, current_id),
+        &probe_headers,
+    )
+    .await
+    {
+        if probe.status == 401 {
+            let body = read_all_remaining(&probe.reader).await.unwrap_or_default();
+            if let Ok(attempt) = bitcode::decode::<FailedAttempt>(&body) {
+                try_count.set(Some(attempt.try_count));
+                ttl.set(Some(attempt.ttl));
+            }
+            popup_ctx.write().show_error(t!(
+                "error-get-paste-failed",
+                status: probe.status.to_string()
+            ));
+            progress.set(None);
+            return;
+        }
+        if (200..300).contains(&probe.status) {
+            let mut pending = Vec::new();
+            if let Ok(frame_bytes) = read_frame_from_stream(&probe.reader, &mut pending).await
+                && let Ok(VersionedPasteFrame::V2 { header, .. }) =
+                    split_versioned_paste_frame(&frame_bytes)
+            {
+                let auth = BundleAuthState::Password { password_hash };
+                let opened = match open_v2_bundle(&header, Some(&kek), None) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        popup_ctx.write().show_error(t!(
+                            "error-decryption-failed",
+                            error: error
+                        ));
+                        progress.set(None);
+                        return;
+                    }
+                };
+                let (cek, manifest, manifest_hash) = opened;
+                let single = manifest.kind == BundleKind::Text || manifest.files.len() == 1;
+                if single {
+                    let full_headers = vec![("X-Password-Hash".to_string(), encoded_hash.clone())];
+                    let full = match fetch_stream(
+                        &format!("{}/api/paste/{}/data", BASE_URL, current_id),
+                        &full_headers,
+                    )
+                    .await
+                    {
+                        Ok(fetch) if (200..300).contains(&fetch.status) => fetch,
+                        _ => {
+                            popup_ctx
+                                .write()
+                                .show_error(t!("error-get-paste-failed", status: "data"));
+                            progress.set(None);
+                            return;
+                        }
+                    };
+                    let mut full_pending = Vec::new();
+                    let frame_bytes =
+                        match read_frame_from_stream(&full.reader, &mut full_pending).await {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                popup_ctx.write().show_error(t!(
+                                    "error-decryption-failed",
+                                    error: error
+                                ));
+                                progress.set(None);
+                                return;
+                            }
+                        };
+                    let full_header = match split_versioned_paste_frame(&frame_bytes) {
+                        Ok(VersionedPasteFrame::V2 { header, .. }) => header,
+                        _ => {
+                            popup_ctx.write().show_error(t!(
+                                "error-decryption-failed",
+                                error: "Paste format changed"
+                            ));
+                            progress.set(None);
+                            return;
+                        }
+                    };
+                    let (cek, manifest, manifest_hash) =
+                        match open_v2_bundle(&full_header, Some(&kek), None) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                popup_ctx.write().show_error(t!(
+                                    "error-decryption-failed",
+                                    error: error
+                                ));
+                                progress.set(None);
+                                return;
+                            }
+                        };
+                    handle_v2_bundle(
+                        &current_id,
+                        full_header,
+                        full.reader,
+                        full_pending,
+                        cek,
+                        manifest,
+                        manifest_hash,
+                        auth,
+                        Some(password_hash),
+                        popup_ctx,
+                        try_count,
+                        ttl,
+                        progress,
+                        paste_content,
+                        burn_after_read,
+                        content_key,
+                        Some(old_password_hash),
+                        can_change_password,
+                        recipient_session,
+                    )
+                    .await;
+                } else {
+                    handle_v2_bundle(
+                        &current_id,
+                        header,
+                        probe.reader,
+                        pending,
+                        cek,
+                        manifest,
+                        manifest_hash,
+                        auth,
+                        Some(password_hash),
+                        popup_ctx,
+                        try_count,
+                        ttl,
+                        progress,
+                        paste_content,
+                        burn_after_read,
+                        content_key,
+                        Some(old_password_hash),
+                        can_change_password,
+                        recipient_session,
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+    }
+
     progress.set(Some(ProgressState {
         status: t!("progress-downloading-content"),
         progress: 0.0,
@@ -1145,6 +1914,7 @@ async fn do_decrypt(
                                 filename: frame_header.filename,
                                 content_type: frame_header.content_type,
                                 allow_download: frame_header.allow_download,
+                                bundle: None,
                             }));
                             progress.set(None);
                         }
@@ -1260,33 +2030,77 @@ async fn do_recipient_decrypt(
         progress: 0.0,
     }));
 
-    let content_result = do_xhr_get(
-        &data_url,
-        vec![("X-Account-Proof".to_string(), proof)],
-        |loaded, total| {
-            if total > 0 {
-                let percent = (loaded as f32 / total as f32) * 100.0;
-                let status_text = format!(
-                    "{} · {:.1} / {:.1} MiB",
-                    t!("progress-downloading-percent", percent: format!("{percent:.0}")),
-                    loaded as f32 / 1_048_576.0,
-                    total as f32 / 1_048_576.0
-                );
-                progress.set(Some(ProgressState {
-                    status: status_text,
-                    progress: percent,
-                }));
-            } else if loaded > 0 {
-                let status_text =
-                    t!("progress-downloading-kb", kb: format!("{:.1}", loaded as f32 / 1024.0));
-                progress.set(Some(ProgressState {
-                    status: status_text,
-                    progress: 0.0,
-                }));
+    let content_result: Result<XhrResponse, String> =
+        match fetch_stream(&data_url, &[("X-Account-Proof".to_string(), proof)]).await {
+            Ok(fetch) if (200..300).contains(&fetch.status) => {
+                let mut pending = Vec::new();
+                match read_frame_from_stream(&fetch.reader, &mut pending).await {
+                    Ok(frame_bytes) => {
+                        if let Ok(VersionedPasteFrame::V2 { header, .. }) =
+                            split_versioned_paste_frame(&frame_bytes)
+                        {
+                            match open_v2_bundle(&header, None, Some(&key)) {
+                                Ok((cek, manifest, manifest_hash)) => {
+                                    handle_v2_bundle(
+                                        current_id,
+                                        header,
+                                        fetch.reader,
+                                        pending,
+                                        cek,
+                                        manifest,
+                                        manifest_hash,
+                                        BundleAuthState::Recipient(key),
+                                        None,
+                                        popup_ctx,
+                                        try_count,
+                                        ttl,
+                                        progress,
+                                        paste_content,
+                                        burn_after_read,
+                                        content_key,
+                                        None,
+                                        can_change_password,
+                                        recipient_session,
+                                    )
+                                    .await;
+                                }
+                                Err(error) => {
+                                    popup_ctx.write().show_error(t!(
+                                        "error-decryption-failed",
+                                        error: error
+                                    ));
+                                    progress.set(None);
+                                }
+                            }
+                            return;
+                        }
+                        let mut body = frame_bytes;
+                        body.extend_from_slice(&pending);
+                        match read_all_remaining(&fetch.reader).await {
+                            Ok(rest) => {
+                                body.extend_from_slice(&rest);
+                                Ok(XhrResponse {
+                                    status: fetch.status,
+                                    status_text: String::new(),
+                                    body: Some(body),
+                                })
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
-        },
-    )
-    .await;
+            Ok(fetch) => {
+                let body = read_all_remaining(&fetch.reader).await.ok();
+                Ok(XhrResponse {
+                    status: fetch.status,
+                    status_text: String::new(),
+                    body,
+                })
+            }
+            Err(error) => Err(error),
+        };
 
     match content_result {
         Ok(response) if response.status >= 200 && response.status < 300 => {
@@ -1498,6 +2312,7 @@ async fn do_recipient_decrypt(
                         filename: frame_header.filename,
                         content_type: frame_header.content_type,
                         allow_download: frame_header.allow_download,
+                        bundle: None,
                     }));
                     progress.set(None);
                 }

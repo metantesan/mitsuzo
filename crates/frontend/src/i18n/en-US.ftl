@@ -321,3 +321,11 @@ footer-github = GitHub
 footer-tagline = Built for one. Available to anyone who needs it.
 
 content-cipher = Content cipher
+
+choose-files = Files (multiple or folder)
+choose-folder = Choose folder
+inbox-entry-bundle = Encrypted bundle
+bundle-title = Encrypted bundle
+bundle-summary = Paste { $id } · { $files } files · { $size }
+download-all = Download bundle (.tar)
+bundle-unavailable = Bundle content is unavailable

@@ -4,6 +4,7 @@ use crate::account::{
     RecipientEphemeral, RecipientTarget, fetch_xwing_public_key, use_recipient_ephemerals,
     use_recipient_target,
 };
+use crate::bundle_web::{BundleInput, WebFile, build_compressed_block, prepare_bundle};
 use crate::components::{PopupContext, QrCode};
 use crate::sanitize_id;
 use crate::utils::{
@@ -13,24 +14,25 @@ use base64::Engine as _;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use dioxus_i18n::t;
+use mitsuzo_bundle::{BundleKind, BundlePlan};
 use mitsuzo_core::{
-    Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
-    compute_burn_receipt, encrypt_blake3_commitment, encrypt_setup, generate_content_key,
-    get_ciphertext_size, seal_content_key_for_xwing,
+    ContentCipherKind, ContentStreamEncoder, V2CommitmentContext, account_id_matches_query,
+    blake3_digest, compute_burn_receipt, encrypt_metadata, encrypt_setup, encrypt_v2_commitment,
+    generate_content_key, get_ciphertext_size, seal_content_key_for_xwing,
 };
 use mitsuzo_types::{
-    AccountProfileResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN, Blake3CreatePasteRequest, CHUNK_SIZE,
-    ChunkInfoResponse, CreatePasteHeader, DataType, GetStatsResponse, InitPasteResponse,
-    KeyEnvelope, MAX_PASTE_SIZE, RecipientEnvelope, UPLOAD_CHUNK_SIZE, encode_blake3_create,
+    AccountProfileResponse, CHUNK_SIZE, ChunkInfoResponse, CipherSuite, CreatePasteV2Request,
+    GetStatsResponse, InitPasteResponse, KeyEnvelope, MAX_PASTE_SIZE,
+    PROTOCOL_VERSION_ENCRYPTED_BUNDLE, RecipientEnvelope, UPLOAD_CHUNK_SIZE, encode_v2_create,
+    v2_commitment_ciphertext_len,
 };
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys;
 
-const PROGRESS_DEBOUNCE_MS: f64 = 100.0;
 const UPLOAD_RETRY_MAX_DELAY_MS: u32 = 10_000;
 
 async fn upload_chunk_with_retry<F>(
@@ -111,13 +113,6 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn now_ms() -> f64 {
-    web_sys::window()
-        .and_then(|window| window.performance())
-        .map(|performance| performance.now())
-        .unwrap_or(0.0)
-}
-
 async fn cancel_remote_paste(id: &str, upload_token: &str) {
     let _ = do_xhr_post_headers(
         &format!("{}/api/paste/{id}/cancel", BASE_URL),
@@ -183,9 +178,7 @@ pub fn home_view() -> Element {
     let mut generated_id: Signal<Option<String>> = use_signal(|| None);
     let mut bin_id_input = use_signal(String::new);
     let navigator = use_navigator();
-    let mut file_data: Signal<Option<web_sys::File>> = use_signal(|| None);
-    let mut file_name: Signal<Option<String>> = use_signal(|| None);
-    let mut file_content_type: Signal<Option<String>> = use_signal(|| None);
+    let mut selected_files: Signal<Vec<WebFile>> = use_signal(Vec::new);
     let mut progress: Signal<Option<ProgressState>> = use_signal(|| None);
     let create_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
     let mut popup_ctx = use_context::<Signal<PopupContext>>();
@@ -348,8 +341,6 @@ pub fn home_view() -> Element {
                 let recipient_info = recipient.read().clone();
                 let password = password_input.read().clone();
                 let password_mode = mode == EncryptMode::Password;
-                // Account mode has no password at all; password mode
-                // auto-generates one when the field is left empty.
                 let auto_password = password_mode && password.is_empty();
                 auto_generated.set(auto_password);
                 if auto_password {
@@ -371,20 +362,16 @@ pub fn home_view() -> Element {
                 } else {
                     password
                 };
-
                 if !password_mode && recipient_info.is_none() {
                     popup_ctx.write().show_error(t!("recipient-required"));
                     return;
                 }
-
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 create_cancel.set(Some(cancel_flag.clone()));
-
                 progress.set(Some(ProgressState {
                     status: t!("progress-validating"),
                     progress: 0.0,
                 }));
-
                 let try_count_value = if try_count_preset.read().as_str() == "custom" {
                     try_count_custom.read().clone()
                 } else {
@@ -412,95 +399,144 @@ pub fn home_view() -> Element {
                     progress.set(None);
                     return;
                 }
-
                 let max_size = stats
                     .read()
                     .as_ref()
                     .map(|s| s.max_file_size)
                     .unwrap_or(MAX_PASTE_SIZE as u64);
-                let file_size_for_chunks: u64;
-                let data_type: DataType;
-                let mut text_fallback: Option<Vec<u8>> = None;
-                if let Some(f) = file_data.read().as_ref() {
-                    if f.size() as u64 > max_size {
-                        popup_ctx.write().show_error(t!(
-                            "error-file-too-large",
-                            size: format_size(max_size)
-                        ));
-                        create_cancel.set(None);
-                        progress.set(None);
-                        return;
-                    }
-                    progress.set(Some(ProgressState {
-                        status: t!("progress-processing-file"),
-                        progress: 100.0,
-                    }));
-                    file_size_for_chunks = f.size() as u64;
-                    data_type = DataType::File;
-                } else {
-                    let text_content = content.read().clone();
-                    if text_content.is_empty() {
-                        popup_ctx.write().show_error(t!("error-content-empty"));
-                        create_cancel.set(None);
-                        progress.set(None);
-                        return;
-                    }
-                    if text_content.len() as u64 > max_size {
-                        popup_ctx.write().show_error(t!(
-                            "error-file-too-large",
-                            size: format_size(max_size)
-                        ));
-                        create_cancel.set(None);
-                        progress.set(None);
-                        return;
-                    }
-                    progress.set(Some(ProgressState {
-                        status: t!("progress-processing-text"),
-                        progress: 100.0,
-                    }));
-                    file_size_for_chunks = text_content.len() as u64;
-                    data_type = DataType::Text;
-                    text_fallback = Some(text_content.into_bytes());
-                }
 
-                let content_key = match generate_content_key() {
-                    Ok(k) => k,
-                    Err(e) => {
+                let files = selected_files.read().clone();
+                let (kind, inputs, is_text): (BundleKind, Vec<BundleInput>, bool) =
+                    if files.is_empty() {
+                        let text_content = content.read().clone();
+                        if text_content.is_empty() {
+                            popup_ctx.write().show_error(t!("error-content-empty"));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                        if text_content.len() as u64 > max_size {
+                            popup_ctx.write().show_error(t!(
+                                "error-file-too-large",
+                                size: format_size(max_size)
+                            ));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                        (
+                            BundleKind::Text,
+                            vec![BundleInput::Memory {
+                                path: "paste.txt".to_string(),
+                                content_type: "text/plain; charset=utf-8".to_string(),
+                                bytes: text_content.into_bytes(),
+                            }],
+                            true,
+                        )
+                    } else {
+                        let total: u64 = files
+                            .iter()
+                            .try_fold(0u64, |sum, file| sum.checked_add(file.size))
+                            .unwrap_or(u64::MAX);
+                        if total > max_size {
+                            popup_ctx.write().show_error(t!(
+                                "error-file-too-large",
+                                size: format_size(max_size)
+                            ));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                        (
+                            BundleKind::Files,
+                            files.into_iter().map(BundleInput::File).collect::<Vec<_>>(),
+                            false,
+                        )
+                    };
+                let plan = match BundlePlan::plan(
+                    kind,
+                    inputs.iter().map(BundleInput::descriptor).collect(),
+                    Vec::new(),
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
                         popup_ctx
                             .write()
-                            .show_error(t!("error-encryption-failed", error: e.to_string()));
+                            .show_error(t!("error-encryption-failed", error: error.to_string()));
                         create_cancel.set(None);
                         progress.set(None);
                         return;
                     }
                 };
 
-                let total_chunks = if file_size_for_chunks == 0 {
-                    1
-                } else {
-                    (file_size_for_chunks as usize).div_ceil(CHUNK_SIZE) as u32
+                progress.set(Some(ProgressState {
+                    status: if is_text {
+                        t!("progress-processing-text")
+                    } else {
+                        t!("progress-processing-file")
+                    },
+                    progress: 0.0,
+                }));
+                let prepared = match prepare_bundle(&plan, &inputs).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: error));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
                 };
-
-                let (header, session_ephemeral, xwing_ciphertext): (
-                    CreatePasteHeader,
-                    Option<SenderEphemeralKey>,
-                    Option<Vec<u8>>,
+                if cancel_flag.load(Ordering::Relaxed) {
+                    create_cancel.set(None);
+                    progress.set(None);
+                    return;
+                }
+                let content_key = match generate_content_key() {
+                    Ok(key) => key,
+                    Err(error) => {
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: error));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                };
+                let use_xchacha = *use_xchacha.read();
+                let cipher_suite = if use_xchacha {
+                    CipherSuite::XChaCha20Poly1305
+                } else {
+                    CipherSuite::ChaCha20Poly1305
+                };
+                let cipher_kind = if use_xchacha {
+                    ContentCipherKind::XChaCha20Poly1305
+                } else {
+                    ContentCipherKind::ChaCha20Poly1305
+                };
+                let mut nonce = vec![0u8; cipher_suite.nonce_len()];
+                if let Err(e) = getrandom::fill(&mut nonce) {
+                    popup_ctx.write().show_error(t!(
+                        "error-encryption-failed",
+                        error: format!("nonce generation failed: {e}")
+                    ));
+                    create_cancel.set(None);
+                    progress.set(None);
+                    return;
+                }
+                let mut session_ephemeral: Option<SenderEphemeralKey> = None;
+                let (
+                    salt,
+                    password_hash,
+                    key_envelope,
+                    recipient_envelope,
+                    recipient_pub,
+                    xwing_ciphertext,
                 ) = if !password_mode {
-                    // Recipient mode: seal the CEK to the recipient's
-                    // public key. Both the recipient (via account scalar)
-                    // and the sender (via the ephemeral key held in memory)
-                    // can reopen this envelope.
                     let Some(target) = recipient_info.as_ref() else {
                         return;
                     };
-                    let mut base_nonce = [0u8; 12];
-                    if let Err(e) = getrandom::fill(&mut base_nonce) {
-                        popup_ctx.write().show_error(t!(
-                            "error-encryption-failed",
-                            error: format!("nonce generation failed: {e}")
-                        ));
-                        return;
-                    }
                     let (shared_secret, kem_ciphertext, env_nonce, sealed_cek) =
                         match seal_content_key_for_xwing(&target.xwing_pubkey, &content_key) {
                             Ok(result) => result,
@@ -514,40 +550,23 @@ pub fn home_view() -> Element {
                                 return;
                             }
                         };
-                    let header = CreatePasteHeader {
-                        nonce: base_nonce,
-                        salt: None,
-                        password_hash: None,
-                        key: None,
-                        try_count: None,
-                        ttl_seconds: ttl_seconds_option,
-                        data_type,
-                        filename: file_name.read().clone(),
-                        content_type: file_content_type.read().clone(),
-                        total_chunks,
-                        allow_download: !*disable_download.read(),
-                        burn_after_read: burn_after,
-                        burn_receipt_hash: if burn_after {
-                            compute_burn_receipt(&content_key)
-                        } else {
-                            [0u8; 32]
-                        },
-                        recipient: Some(RecipientEnvelope {
+                    session_ephemeral = Some(SenderEphemeralKey {
+                        recipient_kid: target.kid,
+                        recipient_pub: target.pubkey,
+                        ephemeral_priv: [0; 32],
+                        xwing_shared_secret: Some(shared_secret),
+                    });
+                    (
+                        None,
+                        None,
+                        None,
+                        Some(RecipientEnvelope {
                             recipient_kid: target.kid,
                             ephemeral_pub: [0; 32],
                             nonce: env_nonce,
                             sealed_cek,
                         }),
-                        recipient_pub: Some(target.pubkey),
-                    };
-                    (
-                        header,
-                        Some(SenderEphemeralKey {
-                            recipient_kid: target.kid,
-                            recipient_pub: target.pubkey,
-                            ephemeral_priv: [0; 32],
-                            xwing_shared_secret: Some(shared_secret),
-                        }),
+                        Some(target.pubkey),
                         Some(kem_ciphertext),
                     )
                 } else {
@@ -563,88 +582,123 @@ pub fn home_view() -> Element {
                             return;
                         }
                     };
-                    let salt_bytes = setup.salt;
-                    let nonce_bytes = setup.base_nonce;
-                    let password_hash = setup.password_hash;
-                    let header = CreatePasteHeader {
-                        nonce: nonce_bytes,
-                        salt: Some(salt_bytes),
-                        password_hash: Some(password_hash),
-                        key: Some(KeyEnvelope {
+                    (
+                        Some(setup.salt),
+                        Some(setup.password_hash),
+                        Some(KeyEnvelope {
                             wrap_nonce: setup.wrap_nonce,
                             wrapped_key: setup.wrapped_key,
                         }),
-                        try_count,
-                        ttl_seconds: ttl_seconds_option,
-                        data_type,
-                        filename: file_name.read().clone(),
-                        content_type: file_content_type.read().clone(),
-                        total_chunks,
-                        allow_download: !*disable_download.read(),
-                        burn_after_read: burn_after,
-                        burn_receipt_hash: if burn_after {
-                            compute_burn_receipt(&content_key)
-                        } else {
-                            [0u8; 32]
-                        },
-                        recipient: None,
-                        recipient_pub: None,
-                    };
-                    (header, None, None)
+                        None,
+                        None,
+                        None,
+                    )
                 };
-                let encryption_key = content_key;
-                let nonce_bytes = header.nonce;
-                let xnonce = if *use_xchacha.read() {
-                    let mut nonce = [0u8; 24];
-                    if let Err(e) = getrandom::fill(&mut nonce) {
-                        popup_ctx
-                            .write()
-                            .show_error(t!("error-encryption-failed", error: e.to_string()));
+                let encrypted_metadata =
+                    match encrypt_metadata(&content_key, &prepared.encoded_manifest) {
+                        Ok(value) => value,
+                        Err(e) => {
+                            popup_ctx
+                                .write()
+                                .show_error(t!("error-encryption-failed", error: e));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                    };
+                let total_chunks = if prepared.manifest.archive_size == 0 {
+                    1
+                } else {
+                    match u32::try_from(prepared.manifest.archive_size.div_ceil(CHUNK_SIZE as u64))
+                    {
+                        Ok(chunks) => chunks,
+                        Err(_) => {
+                            popup_ctx.write().show_error(t!(
+                                "error-file-too-large",
+                                size: format_size(max_size)
+                            ));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                    }
+                };
+                let archive_size_usize = match usize::try_from(prepared.manifest.archive_size) {
+                    Ok(size) => size,
+                    Err(_) => {
+                        popup_ctx.write().show_error(t!(
+                            "error-file-too-large",
+                            size: format_size(max_size)
+                        ));
                         create_cancel.set(None);
                         progress.set(None);
                         return;
                     }
-                    Some(nonce)
-                } else {
-                    None
                 };
-                let header_bytes = encode_blake3_create(&Blake3CreatePasteRequest {
-                    header: header.clone(),
+                let commitment_len = v2_commitment_ciphertext_len(6) as u64;
+                let ciphertext_size = match (get_ciphertext_size(archive_size_usize) as u64)
+                    .checked_add(commitment_len)
+                {
+                    Some(size) => size,
+                    None => {
+                        popup_ctx.write().show_error(t!(
+                            "error-encryption-failed",
+                            error: "ciphertext size overflow"
+                        ));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                };
+                let request = CreatePasteV2Request {
+                    protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+                    cipher: cipher_suite,
+                    nonce: nonce.clone(),
+                    salt,
+                    password_hash,
+                    key: key_envelope,
+                    try_count: if recipient_envelope.is_some() {
+                        None
+                    } else {
+                        try_count
+                    },
+                    ttl_seconds: ttl_seconds_option,
+                    allow_download: !*disable_download.read(),
+                    burn_after_read: burn_after,
+                    burn_receipt_hash: if burn_after {
+                        compute_burn_receipt(&content_key)
+                    } else {
+                        [0u8; 32]
+                    },
+                    recipient: recipient_envelope,
+                    recipient_pub,
                     xwing_ciphertext,
-                    xchacha_nonce: xnonce,
-                });
-
+                    total_chunks,
+                    ciphertext_size,
+                    encrypted_metadata,
+                };
+                let header_bytes = encode_v2_create(&request);
                 progress.set(Some(ProgressState {
                     status: t!("progress-initiating-upload"),
                     progress: 0.0,
                 }));
-
-                let init_path = if xnonce.is_some() {
-                    "/api/paste/xchacha"
-                } else {
-                    "/api/paste"
-                };
-                let init_result = do_xhr_post(
-                    &format!("{}{}", BASE_URL, init_path),
-                    header_bytes,
-                    |_, _| {},
-                )
-                .await;
-
+                let init_result =
+                    do_xhr_post(&format!("{}/api/paste", BASE_URL), header_bytes, |_, _| {}).await;
                 let (paste_id, upload_token) = match init_result {
                     Ok(response) if response.status >= 200 && response.status < 300 => {
                         match response
                             .body
-                            .and_then(|b| bitcode::decode::<InitPasteResponse>(&b).ok())
+                            .and_then(|body| bitcode::decode::<InitPasteResponse>(&body).ok())
                         {
-                            Some(r) => (
-                                r.id,
-                                base64::engine::general_purpose::STANDARD.encode(r.upload_token),
+                            Some(init) => (
+                                init.id,
+                                base64::engine::general_purpose::STANDARD.encode(init.upload_token),
                             ),
                             None => {
-                                popup_ctx.write().show_error(
-                                    t!("error-parse-response-failed", error: "init response"),
-                                );
+                                popup_ctx.write().show_error(t!(
+                                    "error-parse-response-failed",
+                                    error: "init response"
+                                ));
                                 create_cancel.set(None);
                                 progress.set(None);
                                 return;
@@ -652,488 +706,218 @@ pub fn home_view() -> Element {
                         }
                     }
                     _ => {
-                        popup_ctx
-                            .write()
-                            .show_error(t!("error-create-paste-failed", status: "init"));
+                        popup_ctx.write().show_error(t!(
+                            "error-create-paste-failed",
+                            status: "init"
+                        ));
                         create_cancel.set(None);
                         progress.set(None);
                         return;
                     }
                 };
-
                 if cancel_flag.load(Ordering::Relaxed) {
                     cancel_remote_paste(&paste_id, &upload_token).await;
                     create_cancel.set(None);
                     progress.set(None);
                     return;
                 }
-
+                let mut encoder = match ContentStreamEncoder::new(cipher_kind, &content_key, &nonce)
+                {
+                    Ok(value) => value,
+                    Err(e) => {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: e));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                };
+                let mut pending: Vec<u8> = Vec::with_capacity(UPLOAD_CHUNK_SIZE + CHUNK_SIZE + 64);
+                let mut uploaded_chunks = 0u32;
+                let mut uploaded_ciphertext = 0u64;
+                let expected_upload_chunks = ciphertext_size.div_ceil(UPLOAD_CHUNK_SIZE as u64);
                 progress.set(Some(ProgressState {
                     status: t!("progress-encrypting"),
                     progress: 0.0,
                 }));
-
-                let mut enc_body = Vec::new();
-                let mut plaintext_hasher = Blake3Hasher::new();
-                let js_file = file_data.read().as_ref().cloned();
-                let streaming_file = js_file.is_some();
-                let total_ciphertext_size = get_ciphertext_size(file_size_for_chunks as usize)
-                    .saturating_add(BLAKE3_COMMITMENT_CIPHERTEXT_LEN);
-                let mut streamed_upload_chunks = 0u32;
-                let encryption_started_ms = now_ms();
-                let mut last_encryption_progress_ms = encryption_started_ms;
-
-                match (text_fallback, js_file) {
-                    (Some(text_bytes), _) => {
-                        let chunk_size = get_ciphertext_size(text_bytes.len());
-                        enc_body.reserve(chunk_size);
-                        for i in 0..total_chunks {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            let start = i as usize * CHUNK_SIZE;
-                            let end = (start + CHUNK_SIZE).min(text_bytes.len());
-                            let chunk = &text_bytes[start..end];
-                            if let Err(e) = plaintext_hasher.absorb(chunk) {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                popup_ctx.write().show_error(t!("error-encryption-failed", error: format!("BLAKE3 failed: {e}")));
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            let result = match xnonce {
-                                Some(nonce) => ContentCipherKind::XChaCha20Poly1305.encrypt_chunk(
-                                    &encryption_key,
-                                    &nonce,
-                                    i,
-                                    chunk,
-                                    &mut enc_body,
-                                ),
-                                None => ContentCipherKind::ChaCha20Poly1305.encrypt_chunk(
-                                    &encryption_key,
-                                    &nonce_bytes,
-                                    i,
-                                    chunk,
-                                    &mut enc_body,
-                                ),
-                            };
-                            if let Err(e) = result {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                popup_ctx.write().show_error(
-                                    t!("error-encryption-failed", error: e.to_string()),
-                                );
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            let current_ms = now_ms();
-                            if current_ms - last_encryption_progress_ms >= PROGRESS_DEBOUNCE_MS
-                                || i + 1 == total_chunks
-                            {
-                                last_encryption_progress_ms = current_ms;
-                                let percent = ((i + 1) as f32 / total_chunks as f32) * 100.0;
-                                let processed = end as u64;
-                                let elapsed_seconds =
-                                    ((now_ms() - encryption_started_ms) / 1000.0).max(0.001);
-                                let speed_mbps = processed as f64 / 1_000_000.0 / elapsed_seconds;
-                                progress.set(Some(ProgressState {
-                                    status: format!(
-                                        "{} · {} / {} · {speed_mbps:.1} MB/s",
-                                        t!("progress-encrypting-percent", percent: format!("{percent:.0}")),
-                                        format_size(processed),
-                                        format_size(text_bytes.len() as u64)
-                                    ),
-                                    progress: percent,
-                                }));
-                                sleep_ms(0).await;
-                            }
-                        }
-                    }
-                    (_, Some(file)) => {
-                        enc_body.reserve(UPLOAD_CHUNK_SIZE + 64);
-                        for i in 0..total_chunks {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            let start = i as u64 * CHUNK_SIZE as u64;
-                            let end =
-                                std::cmp::min(start + CHUNK_SIZE as u64, file_size_for_chunks);
-                            let blob = match file.slice_with_f64_and_f64(start as f64, end as f64) {
-                                Ok(blob) => blob,
-                                Err(error) => {
-                                    cancel_remote_paste(&paste_id, &upload_token).await;
-                                    popup_ctx.write().show_error(t!("error-encryption-failed", error: format!("slice failed: {error:?}")));
-                                    create_cancel.set(None);
-                                    progress.set(None);
-                                    return;
-                                }
-                            };
-                            let g_blob: gloo_file::Blob = blob.into();
-                            let chunk_bytes = match gloo_file::futures::read_as_bytes(&g_blob).await
-                            {
-                                Ok(bytes) => bytes,
-                                Err(error) => {
-                                    cancel_remote_paste(&paste_id, &upload_token).await;
-                                    popup_ctx.write().show_error(t!("error-encryption-failed", error: format!("read failed: {error:?}")));
-                                    create_cancel.set(None);
-                                    progress.set(None);
-                                    return;
-                                }
-                            };
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            if let Err(e) = plaintext_hasher.absorb(&chunk_bytes) {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                popup_ctx.write().show_error(t!("error-encryption-failed", error: format!("BLAKE3 failed: {e}")));
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            if let Err(e) = match xnonce {
-                                Some(nonce) => ContentCipherKind::XChaCha20Poly1305.encrypt_chunk(
-                                    &encryption_key,
-                                    &nonce,
-                                    i,
-                                    &chunk_bytes,
-                                    &mut enc_body,
-                                ),
-                                None => ContentCipherKind::ChaCha20Poly1305.encrypt_chunk(
-                                    &encryption_key,
-                                    &nonce_bytes,
-                                    i,
-                                    &chunk_bytes,
-                                    &mut enc_body,
-                                ),
-                            } {
-                                cancel_remote_paste(&paste_id, &upload_token).await;
-                                popup_ctx.write().show_error(
-                                    t!("error-encryption-failed", error: e.to_string()),
-                                );
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                            while enc_body.len() >= UPLOAD_CHUNK_SIZE {
-                                let remainder = enc_body.split_off(UPLOAD_CHUNK_SIZE);
-                                let batch = std::mem::replace(&mut enc_body, remainder);
-                                let sent = upload_chunk_with_retry(
-                                    &format!(
-                                        "{}/api/paste/{}/chunk/{}",
-                                        BASE_URL, paste_id, streamed_upload_chunks
-                                    ),
-                                    batch,
-                                    &upload_token,
-                                    cancel_flag.clone(),
-                                    |_, _| {},
-                                )
-                                .await;
-                                if sent.is_err() {
-                                    cancel_remote_paste(&paste_id, &upload_token).await;
-                                    popup_ctx.write().show_error(t!("error-create-paste-failed", status: format!("chunk {}", streamed_upload_chunks)));
-                                    create_cancel.set(None);
-                                    progress.set(None);
-                                    return;
-                                }
-                                streamed_upload_chunks += 1;
-                                progress.set(Some(ProgressState {
-                                    status: format!(
-                                        "Uploading · {} / {}",
-                                        format_size(
-                                            u64::from(streamed_upload_chunks)
-                                                * UPLOAD_CHUNK_SIZE as u64
-                                        ),
-                                        format_size(total_ciphertext_size as u64)
-                                    ),
-                                    progress: (u64::from(streamed_upload_chunks)
-                                        * UPLOAD_CHUNK_SIZE as u64)
-                                        as f32
-                                        / total_ciphertext_size.max(1) as f32
-                                        * 100.0,
-                                }));
-                            }
-                            let current_ms = now_ms();
-                            if current_ms - last_encryption_progress_ms >= PROGRESS_DEBOUNCE_MS
-                                || i + 1 == total_chunks
-                            {
-                                last_encryption_progress_ms = current_ms;
-                                let pct = ((i + 1) as f32 / total_chunks as f32) * 100.0;
-                                let processed = end;
-                                let elapsed_seconds =
-                                    ((now_ms() - encryption_started_ms) / 1000.0).max(0.001);
-                                let speed_mbps = processed as f64 / 1_000_000.0 / elapsed_seconds;
-                                progress.set(Some(ProgressState {
-                                    status: format!(
-                                        "{} · {} / {} · {speed_mbps:.1} MB/s",
-                                        t!("progress-encrypting-percent", percent: format!("{pct:.0}")),
-                                        format_size(end),
-                                        format_size(file_size_for_chunks)
-                                    ),
-                                    progress: pct,
-                                }));
-                                sleep_ms(0).await;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                let mut plaintext_hash = [0u8; 32];
-                if let Err(e) = plaintext_hasher.squeeze(&mut plaintext_hash) {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    popup_ctx.write().show_error(
-                        t!("error-encryption-failed", error: format!("BLAKE3 failed: {e}")),
-                    );
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-                let commitment_metadata = mitsuzo_types::blake3_metadata_binding(
-                    &paste_id,
-                    &header.data_type,
-                    &header.filename,
-                    &header.content_type,
-                    total_chunks,
-                    file_size_for_chunks,
-                    header.allow_download,
-                    header.burn_after_read,
-                );
-                let commitment_result = match xnonce {
-                    Some(nonce) => encrypt_blake3_commitment(
-                        ContentCipherKind::XChaCha20Poly1305,
-                        &encryption_key,
-                        &nonce,
-                        Blake3CommitmentContext {
-                            paste_id: &paste_id,
-                            total_chunks,
-                            plaintext_len: file_size_for_chunks,
-                            metadata: &commitment_metadata,
-                        },
-                        &plaintext_hash,
-                        &mut enc_body,
-                    ),
-                    None => encrypt_blake3_commitment(
-                        ContentCipherKind::ChaCha20Poly1305,
-                        &encryption_key,
-                        &nonce_bytes,
-                        Blake3CommitmentContext {
-                            paste_id: &paste_id,
-                            total_chunks,
-                            plaintext_len: file_size_for_chunks,
-                            metadata: &commitment_metadata,
-                        },
-                        &plaintext_hash,
-                        &mut enc_body,
-                    ),
-                };
-                if let Err(e) = commitment_result {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    popup_ctx
-                        .write()
-                        .show_error(t!("error-encryption-failed", error: e.to_string()));
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-
-                if streaming_file && !enc_body.is_empty() {
-                    let batch = std::mem::take(&mut enc_body);
-                    let sent = upload_chunk_with_retry(
-                        &format!(
-                            "{}/api/paste/{}/chunk/{}",
-                            BASE_URL, paste_id, streamed_upload_chunks
-                        ),
-                        batch,
-                        &upload_token,
-                        cancel_flag.clone(),
-                        |_, _| {},
-                    )
-                    .await;
-                    if sent.is_err() {
-                        cancel_remote_paste(&paste_id, &upload_token).await;
-                        popup_ctx.write().show_error(t!("error-create-paste-failed", status: format!("chunk {}", streamed_upload_chunks)));
-                        create_cancel.set(None);
-                        progress.set(None);
-                        return;
-                    }
-                    streamed_upload_chunks += 1;
-                }
-
-                if cancel_flag.load(Ordering::Relaxed) {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-
-                if cancel_flag.load(Ordering::Relaxed) {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-
-                let total_upload_chunks = total_ciphertext_size.div_ceil(UPLOAD_CHUNK_SIZE);
-
-                // Remember the sender's ephemeral key so this session can
-                // reopen the paste (ECDH symmetry with the recipient).
-                if let Some(eph) = session_ephemeral {
-                    recipient_ephemerals.write().push(RecipientEphemeral {
-                        paste_id: paste_id.clone(),
-                        recipient_kid: eph.recipient_kid,
-                        recipient_pub: eph.recipient_pub,
-                        ephemeral_priv: eph.ephemeral_priv,
-                        xwing_shared_secret: eph.xwing_shared_secret,
-                    });
-                }
-
-                let chunk_info = do_xhr_get(
-                    &format!("{}/api/paste/{}/chunks", BASE_URL, paste_id),
-                    vec![],
-                    |_, _| {},
-                )
-                .await;
-                if cancel_flag.load(Ordering::Relaxed) {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-                let start_chunk = match chunk_info {
-                    Ok(r) if r.status >= 200 && r.status < 300 => r
-                        .body
-                        .as_ref()
-                        .and_then(|b| bitcode::decode::<ChunkInfoResponse>(b).ok())
-                        .map(|c| c.received)
-                        .unwrap_or(0),
-                    _ if streaming_file => streamed_upload_chunks,
-                    _ => 0,
-                };
-
-                if streaming_file && start_chunk < streamed_upload_chunks {
-                    cancel_remote_paste(&paste_id, &upload_token).await;
-                    popup_ctx
-                        .write()
-                        .show_error(t!("error-create-paste-failed", status: "chunk verification"));
-                    create_cancel.set(None);
-                    progress.set(None);
-                    return;
-                }
-
-                let mut completed_bytes =
-                    (start_chunk as usize * UPLOAD_CHUNK_SIZE).min(enc_body.len());
-                let upload_start_pct =
-                    completed_bytes as f32 / enc_body.len().max(1) as f32 * 100.0;
-                progress.set(Some(ProgressState {
-                    status: format!(
-                        "Uploading · {} / {} · 0.0 MB/s",
-                        format_size(completed_bytes as u64),
-                        format_size(enc_body.len() as u64)
-                    ),
-                    progress: upload_start_pct,
-                }));
-
-                let upload_started_ms = now_ms();
-                let mut last_upload_progress_ms = upload_started_ms;
-                let mut uploaded_this_run = 0usize;
-                for i in start_chunk..total_upload_chunks as u32 {
-                    let chunk_start = i as usize * UPLOAD_CHUNK_SIZE;
-                    let chunk_end = std::cmp::min(chunk_start + UPLOAD_CHUNK_SIZE, enc_body.len());
-                    let chunk_data = enc_body[chunk_start..chunk_end].to_vec();
-                    let uploaded_chunk_len = chunk_data.len();
-
-                    let upload_result = upload_chunk_with_retry(
-                        &format!("{}/api/paste/{}/chunk/{}", BASE_URL, paste_id, i),
-                        chunk_data,
-                        &upload_token,
-                        cancel_flag.clone(),
-                        |loaded, total| {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let current_ms = now_ms();
-                            if current_ms - last_upload_progress_ms < PROGRESS_DEBOUNCE_MS
-                                && loaded < total
-                            {
-                                return;
-                            }
-                            last_upload_progress_ms = current_ms;
-                            let current_chunk_bytes = (loaded as usize).min(uploaded_chunk_len);
-                            let bytes_transferred = completed_bytes + current_chunk_bytes;
-                            let overall_pct =
-                                bytes_transferred as f32 / enc_body.len().max(1) as f32 * 100.0;
-                            let elapsed_seconds = ((now_ms() - upload_started_ms) / 1000.0).max(0.001);
-                            let speed_mbps =
-                                (uploaded_this_run + current_chunk_bytes) as f64
-                                    / 1_000_000.0
-                                    / elapsed_seconds;
-                            progress.set(Some(ProgressState {
-                                status: format!(
-                                    "{} · this upload {} / {} · total {} / {} · {speed_mbps:.1} MB/s",
-                                    t!("progress-upload-percent", percent: format!("{overall_pct:.0}")),
-                                    format_size(current_chunk_bytes as u64),
-                                    format_size(total.max(uploaded_chunk_len as u64)),
-                                    format_size(bytes_transferred as u64),
-                                    format_size(enc_body.len() as u64)
-                                ),
-                                progress: overall_pct,
-                            }));
-                        },
-                    )
-                    .await;
-
+                for (block_index, block) in plan.blocks.iter().enumerate() {
                     if cancel_flag.load(Ordering::Relaxed) {
                         cancel_remote_paste(&paste_id, &upload_token).await;
                         create_cancel.set(None);
                         progress.set(None);
                         return;
                     }
-
-                    match upload_result {
-                        Ok(()) => {
-                            completed_bytes += uploaded_chunk_len;
-                            uploaded_this_run += uploaded_chunk_len;
-                            let percent =
-                                completed_bytes as f32 / enc_body.len().max(1) as f32 * 100.0;
-                            let elapsed_seconds =
-                                ((now_ms() - upload_started_ms) / 1000.0).max(0.001);
-                            let speed_mbps =
-                                uploaded_this_run as f64 / 1_000_000.0 / elapsed_seconds;
-                            progress.set(Some(ProgressState {
-                                status: format!(
-                                    "{} · {} / {} · {speed_mbps:.1} MB/s",
-                                    t!("progress-upload-percent", percent: format!("{percent:.0}")),
-                                    format_size(completed_bytes as u64),
-                                    format_size(enc_body.len() as u64)
-                                ),
-                                progress: percent,
-                            }));
-                        }
-                        _ => {
-                            popup_ctx.write().show_error(
-                                t!("error-create-paste-failed", status: format!("chunk {}", i)),
-                            );
+                    let compressed = match build_compressed_block(block, &inputs).await {
+                        Ok(value) => value,
+                        Err(e) => {
+                            cancel_remote_paste(&paste_id, &upload_token).await;
+                            popup_ctx
+                                .write()
+                                .show_error(t!("error-encryption-failed", error: e));
                             create_cancel.set(None);
                             progress.set(None);
                             return;
                         }
+                    };
+                    if compressed.len() != prepared.compressed_sizes[block_index] as usize {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx.write().show_error(t!(
+                            "error-encryption-failed",
+                            error: "compression output changed between passes"
+                        ));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                    if let Err(e) = encoder.push(&compressed, &mut pending) {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: e));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                    while pending.len() >= UPLOAD_CHUNK_SIZE {
+                        let rest = pending.split_off(UPLOAD_CHUNK_SIZE);
+                        let batch = std::mem::replace(&mut pending, rest);
+                        let batch_len = batch.len();
+                        let sent = upload_chunk_with_retry(
+                            &format!(
+                                "{}/api/paste/{}/chunk/{}",
+                                BASE_URL, paste_id, uploaded_chunks
+                            ),
+                            batch,
+                            &upload_token,
+                            cancel_flag.clone(),
+                            |_, _| {},
+                        )
+                        .await;
+                        if let Err(e) = sent {
+                            cancel_remote_paste(&paste_id, &upload_token).await;
+                            popup_ctx.write().show_error(t!(
+                                "error-create-paste-failed",
+                                status: e
+                            ));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                        uploaded_ciphertext += batch_len as u64;
+                        uploaded_chunks += 1;
+                        let pct =
+                            uploaded_ciphertext as f32 / ciphertext_size.max(1) as f32 * 100.0;
+                        progress.set(Some(ProgressState {
+                            status: format!(
+                                "Uploading · {} / {}",
+                                format_size(uploaded_ciphertext),
+                                format_size(ciphertext_size)
+                            ),
+                            progress: pct,
+                        }));
+                        sleep_ms(0).await;
                     }
                 }
-
+                let data_chunks = match encoder.finish(&mut pending) {
+                    Ok(chunks) => chunks,
+                    Err(e) => {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: e));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                };
+                if data_chunks != total_chunks {
+                    cancel_remote_paste(&paste_id, &upload_token).await;
+                    popup_ctx.write().show_error(t!(
+                        "error-encryption-failed",
+                        error: "content chunk count mismatch"
+                    ));
+                    create_cancel.set(None);
+                    progress.set(None);
+                    return;
+                }
+                let manifest_hash = match blake3_digest(&prepared.encoded_manifest) {
+                    Ok(hash) => hash,
+                    Err(e) => {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx
+                            .write()
+                            .show_error(t!("error-encryption-failed", error: e));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                };
+                if let Err(e) = encrypt_v2_commitment(
+                    cipher_kind,
+                    &content_key,
+                    &nonce,
+                    V2CommitmentContext {
+                        paste_id: &paste_id,
+                        total_chunks,
+                        archive_len: prepared.manifest.archive_size,
+                        manifest_hash: &manifest_hash,
+                    },
+                    &prepared.archive_hash,
+                    &mut pending,
+                ) {
+                    cancel_remote_paste(&paste_id, &upload_token).await;
+                    popup_ctx
+                        .write()
+                        .show_error(t!("error-encryption-failed", error: e));
+                    create_cancel.set(None);
+                    progress.set(None);
+                    return;
+                }
+                if !pending.is_empty() {
+                    let batch_len = pending.len();
+                    let sent = upload_chunk_with_retry(
+                        &format!(
+                            "{}/api/paste/{}/chunk/{}",
+                            BASE_URL, paste_id, uploaded_chunks
+                        ),
+                        std::mem::take(&mut pending),
+                        &upload_token,
+                        cancel_flag.clone(),
+                        |_, _| {},
+                    )
+                    .await;
+                    if let Err(e) = sent {
+                        cancel_remote_paste(&paste_id, &upload_token).await;
+                        popup_ctx.write().show_error(t!(
+                            "error-create-paste-failed",
+                            status: e
+                        ));
+                        create_cancel.set(None);
+                        progress.set(None);
+                        return;
+                    }
+                    uploaded_ciphertext += batch_len as u64;
+                    uploaded_chunks += 1;
+                }
+                if uploaded_ciphertext != ciphertext_size
+                    || u64::from(uploaded_chunks) != expected_upload_chunks
+                {
+                    cancel_remote_paste(&paste_id, &upload_token).await;
+                    popup_ctx.write().show_error(t!(
+                        "error-upload-incomplete",
+                        received: uploaded_chunks,
+                        total: expected_upload_chunks
+                    ));
+                    create_cancel.set(None);
+                    progress.set(None);
+                    return;
+                }
                 progress.set(Some(ProgressState {
                     status: t!("progress-finalizing"),
                     progress: 0.0,
                 }));
-
                 let complete_result = do_xhr_post_headers(
                     &format!("{}/api/paste/{}/complete", BASE_URL, paste_id),
                     Vec::new(),
@@ -1141,16 +925,23 @@ pub fn home_view() -> Element {
                     |_, _| {},
                 )
                 .await;
-
                 if cancel_flag.load(Ordering::Relaxed) {
                     cancel_remote_paste(&paste_id, &upload_token).await;
                     create_cancel.set(None);
                     progress.set(None);
                     return;
                 }
-
                 match complete_result {
                     Ok(response) if response.status >= 200 && response.status < 300 => {
+                        if let Some(eph) = session_ephemeral {
+                            recipient_ephemerals.write().push(RecipientEphemeral {
+                                paste_id: paste_id.clone(),
+                                recipient_kid: eph.recipient_kid,
+                                recipient_pub: eph.recipient_pub,
+                                ephemeral_priv: eph.ephemeral_priv,
+                                xwing_shared_secret: eph.xwing_shared_secret,
+                            });
+                        }
                         generated_id.set(Some(paste_id));
                         create_cancel.set(None);
                         let complete_status = t!("progress-upload-complete");
@@ -1182,14 +973,19 @@ pub fn home_view() -> Element {
                         .and_then(|body| bitcode::decode::<ChunkInfoResponse>(&body).ok())
                         .map(|info| info.received)
                         .unwrap_or(0);
-                        popup_ctx.write().show_error(t!("error-upload-incomplete", received: received, total: total_upload_chunks));
+                        popup_ctx.write().show_error(t!(
+                            "error-upload-incomplete",
+                            received: received,
+                            total: expected_upload_chunks
+                        ));
                         create_cancel.set(None);
                         progress.set(None);
                     }
                     _ => {
-                        popup_ctx
-                            .write()
-                            .show_error(t!("error-create-paste-failed", status: "complete"));
+                        popup_ctx.write().show_error(t!(
+                            "error-create-paste-failed",
+                            status: "complete"
+                        ));
                         create_cancel.set(None);
                         progress.set(None);
                     }
@@ -1205,12 +1001,10 @@ pub fn home_view() -> Element {
         }
     };
 
-    let file_size_text = move || {
-        file_data
-            .read()
-            .as_ref()
-            .map(|f| format!("({:.1} KB)", f.size() as f32 / 1024.0))
-            .unwrap_or_default()
+    let files_size_text = move || {
+        let files = selected_files.read();
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        format!("{} files · {}", files.len(), format_size(total))
     };
 
     let account_mode = *encrypt_mode.read() == EncryptMode::Account;
@@ -1228,13 +1022,19 @@ pub fn home_view() -> Element {
             ondrop: move |evt| {
                 evt.prevent_default();
                 drag_over.set(false);
-                let files = evt.files();
-                if let Some(file) = files.into_iter().next()
-                    && let Some(web_file) = file.inner().downcast_ref::<web_sys::File>().cloned()
-                {
-                    file_data.set(Some(web_file));
-                    file_name.set(Some(file.name()));
-                    file_content_type.set(file.content_type());
+                let mut collected = Vec::new();
+                for file in evt.files() {
+                    if let Some(web_file) = file.inner().downcast_ref::<web_sys::File>() {
+                        collected.push(WebFile {
+                            file: web_file.clone(),
+                            path: file.name(),
+                            content_type: file.content_type().unwrap_or_default(),
+                            size: web_file.size() as u64,
+                        });
+                    }
+                }
+                if !collected.is_empty() {
+                    selected_files.set(collected);
                 }
             },
             h1 {
@@ -1330,32 +1130,46 @@ pub fn home_view() -> Element {
                 }
             }
 
-            if let Some(name) = file_name.read().as_ref() {
+            if !selected_files.read().is_empty() {
                 div {
-                    class: "w-full max-w-xl p-4 mb-4 bg-surface text-text rounded-lg flex justify-between items-center",
-                    span { "{name}" }
-                    span {
-                        class: "text-muted text-sm ml-2",
-                        "{file_size_text()}"
+                    class: "w-full max-w-xl p-4 mb-4 bg-surface text-text rounded-lg",
+                    div {
+                        class: "flex justify-between items-center mb-2",
+                        span {
+                            class: "text-sm font-semibold",
+                            {files_size_text()}
+                        }
+                        button {
+                            class: "text-danger hover:text-danger-hover text-sm",
+                            onclick: move |_| {
+                                if !request_create_cancel(progress, create_cancel) {
+                                    progress.set(None);
+                                }
+                                selected_files.set(Vec::new());
+                                if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                                    for id in ["file-upload", "folder-upload"] {
+                                        if let Some(input) = document
+                                            .get_element_by_id(id)
+                                            .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        {
+                                            input.set_value("");
+                                        }
+                                    }
+                                }
+                            },
+                            {t!("clear")}
+                        }
                     }
-                    button {
-                        class: "text-danger hover:text-danger-hover",
-                        onclick: move |_| {
-                            if !request_create_cancel(progress, create_cancel) {
-                                progress.set(None);
+                    div {
+                        class: "max-h-40 overflow-auto space-y-1",
+                        for file in selected_files.read().iter() {
+                            div {
+                                key: "{file.path}",
+                                class: "flex justify-between gap-3 text-sm",
+                                span { class: "truncate", "{file.path}" }
+                                span { class: "text-muted shrink-0", "{format_size(file.size)}" }
                             }
-                            file_name.set(None);
-                            file_data.set(None);
-                            file_content_type.set(None);
-                            if let Some(input) = web_sys::window()
-                                .and_then(|window| window.document())
-                                .and_then(|document| document.get_element_by_id("file-upload"))
-                                .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok())
-                            {
-                                input.set_value("");
-                            }
-                        },
-                        {t!("clear")}
+                        }
                     }
                 }
             } else {
@@ -1373,35 +1187,99 @@ pub fn home_view() -> Element {
                 label {
                     class: "block text-muted text-sm font-bold mb-2",
                     "for": "file-upload",
-                    {t!("or-upload-file")}
+                    {t!("choose-files")}
                 }
                 div {
-                    class: "relative",
-                    input {
-                        class: "hidden",
-                        id: "file-upload",
-                        r#type: "file",
-                        onchange: move |_| {
-                            async move {
-                                let input = web_sys::window()
-                                    .and_then(|w| w.document())
-                                    .and_then(|d| d.get_element_by_id("file-upload"))
-                                    .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
-                                if let Some(input) = input
-                                    && let Some(files) = input.files()
-                                        && let Some(file) = files.get(0) {
-                                            file_data.set(Some(file.clone()));
-                                            file_name.set(Some(file.name()));
-                                            file_content_type.set(Some(file.type_()));
-                                            input.set_value("");
+                    class: "grid grid-cols-2 gap-3",
+                    div {
+                        class: "relative",
+                        input {
+                            class: "hidden",
+                            id: "file-upload",
+                            r#type: "file",
+                            multiple: true,
+                            onchange: move |_| {
+                                async move {
+                                    let input = web_sys::window()
+                                        .and_then(|w| w.document())
+                                        .and_then(|d| d.get_element_by_id("file-upload"))
+                                        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+                                    if let Some(input) = input
+                                        && let Some(files) = input.files()
+                                    {
+                                        let mut collected = Vec::new();
+                                        for index in 0..files.length() {
+                                            if let Some(file) = files.get(index) {
+                                                collected.push(WebFile {
+                                                    path: file.name(),
+                                                    content_type: file.type_(),
+                                                    size: file.size() as u64,
+                                                    file,
+                                                });
+                                            }
                                         }
+                                        if !collected.is_empty() {
+                                            selected_files.set(collected);
+                                        }
+                                        input.set_value("");
+                                    }
+                                }
                             }
                         }
+                        label {
+                            class: "w-full p-4 bg-surface text-muted rounded-lg border border-border border-dashed cursor-pointer block text-center transition-all duration-200",
+                            "for": "file-upload",
+                            {t!("choose-file")}
+                        }
                     }
-                    label {
-                        class: "w-full p-4 bg-surface text-muted rounded-lg border border-border border-dashed cursor-pointer block text-center transition-all duration-200",
-                        "for": "file-upload",
-                        {t!("choose-file")}
+                    div {
+                        class: "relative",
+                        input {
+                            class: "hidden",
+                            id: "folder-upload",
+                            r#type: "file",
+                            multiple: true,
+                            directory: true,
+                            onchange: move |_| {
+                                async move {
+                                    let input = web_sys::window()
+                                        .and_then(|w| w.document())
+                                        .and_then(|d| d.get_element_by_id("folder-upload"))
+                                        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+                                    if let Some(input) = input
+                                        && let Some(files) = input.files()
+                                    {
+                                        let mut collected = Vec::new();
+                                        for index in 0..files.length() {
+                                            if let Some(file) = files.get(index) {
+                                                let relative = js_sys::Reflect::get(
+                                                    &JsValue::from(file.clone()),
+                                                    &JsValue::from_str("webkitRelativePath"),
+                                                )
+                                                .ok()
+                                                .and_then(|value| value.as_string())
+                                                .filter(|path| !path.is_empty());
+                                                collected.push(WebFile {
+                                                    path: relative.unwrap_or_else(|| file.name()),
+                                                    content_type: file.type_(),
+                                                    size: file.size() as u64,
+                                                    file,
+                                                });
+                                            }
+                                        }
+                                        if !collected.is_empty() {
+                                            selected_files.set(collected);
+                                        }
+                                        input.set_value("");
+                                    }
+                                }
+                            }
+                        }
+                        label {
+                            class: "w-full p-4 bg-surface text-muted rounded-lg border border-border border-dashed cursor-pointer block text-center transition-all duration-200",
+                            "for": "folder-upload",
+                            {t!("choose-folder")}
+                        }
                     }
                 }
             }

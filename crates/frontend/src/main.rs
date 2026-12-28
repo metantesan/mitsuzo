@@ -1,6 +1,7 @@
 #![allow(unreachable_code)]
 
 mod account;
+mod bundle_web;
 mod components;
 mod utils;
 mod views;

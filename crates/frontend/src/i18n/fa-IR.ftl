@@ -321,3 +321,11 @@ footer-github = گیت‌هاب
 footer-tagline = برای یک نفر ساخته شد. برای هر کسی که به آن نیاز دارد.
 
 content-cipher = الگوریتم رمزگذاری محتوا
+
+choose-files = فایل‌ها (چندگانه یا پوشه)
+choose-folder = انتخاب پوشه
+inbox-entry-bundle = بسته رمزنگاری‌شده
+bundle-title = بسته رمزنگاری‌شده
+bundle-summary = Paste { $id } · { $files } فایل · { $size }
+download-all = دانلود کل بسته (.tar)
+bundle-unavailable = محتوای بسته در دسترس نیست

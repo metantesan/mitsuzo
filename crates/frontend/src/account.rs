@@ -455,6 +455,7 @@ fn inbox_entry_label(p: &PasteInboxListing) -> String {
         None => match p.data_type {
             DataType::Text => t!("inbox-entry-text").to_string(),
             DataType::File => t!("inbox-entry-file").to_string(),
+            DataType::Bundle => t!("inbox-entry-bundle").to_string(),
         },
     }
 }
