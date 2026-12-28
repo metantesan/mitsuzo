@@ -17,7 +17,10 @@ bitcode.workspace = true
 clap.workspace = true
 colored.workspace = true
 dirs.workspace = true
+futures.workspace = true
 indicatif.workspace = true
+mime_guess.workspace = true
+mitsuzo-bundle.workspace = true
 mitsuzo-types.workspace = true
 mitsuzo-core.workspace = true
 reqwest.workspace = true
@@ -29,6 +32,7 @@ zeroize.workspace = true
 eyre.workspace = true
 color-eyre.workspace = true
 getrandom.workspace = true
+bytes.workspace = true
 
 [lints]
 workspace = true

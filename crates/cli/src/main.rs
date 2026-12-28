@@ -3,35 +3,31 @@ use bip39::Mnemonic;
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use mitsuzo_core::{
-    Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
-    compute_burn_receipt, compute_password_hash, decapsulate_xwing_account, derive_account_scalar,
-    derive_keys, derive_xwing_account_public_key, encrypt_blake3_commitment, encrypt_setup,
-    generate_content_key, get_chunk_bounds, get_ciphertext_size, kid_from_pubkey,
-    kid_from_xwing_pubkey, lock_account_key, open_challenge, open_content_key_for_legacy_xwing,
-    open_content_key_for_recipient, open_content_key_for_xwing_account, pubkey_from_scalar,
-    seal_content_key_for_xwing, unlock_account_key, unwrap_content_key, verify_blake3_commitment,
+    Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, compute_burn_receipt,
+    compute_password_hash, decapsulate_xwing_account, derive_account_scalar, derive_keys,
+    derive_xwing_account_public_key, encrypt_setup, get_chunk_bounds, get_ciphertext_size,
+    kid_from_pubkey, kid_from_xwing_pubkey, lock_account_key, open_challenge, pubkey_from_scalar,
+    unlock_account_key, unwrap_content_key, verify_blake3_commitment,
 };
 use mitsuzo_types::{
     AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
-    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN,
-    Blake3CreatePasteRequest, CHUNK_SIZE, ChallengeResponse, ChangePasswordRequest,
-    ChunkInfoResponse, CreatePasteHeader, DataType, GetSaltResponse, InitPasteResponse,
-    KeyEnvelope, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
-    RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding, encode_blake3_create,
-    split_paste_frame_with_nonce,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN, CHUNK_SIZE,
+    ChallengeResponse, ChangePasswordRequest, DataType, ENCRYPTED_FRAME_FORMAT_MARKER,
+    GetSaltResponse, KeyEnvelope, PasteAuthMode, RegisterAccountRequest, VersionedPasteFrame,
+    blake3_metadata_binding, split_paste_frame_with_nonce, split_versioned_paste_frame,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
 mod benchmark;
+mod bundle_cli;
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(default)]
@@ -56,7 +52,7 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum ContentCipher {
+pub(crate) enum ContentCipher {
     Chacha,
     Xchacha,
 }
@@ -67,8 +63,8 @@ enum Commands {
         /// Content encryption algorithm.
         #[arg(long, value_enum, default_value = "xchacha")]
         cipher: ContentCipher,
-        #[arg(short, long)]
-        file: Option<String>,
+        #[arg(short, long, action = clap::ArgAction::Append)]
+        file: Vec<String>,
         #[arg(short = 'c', long, default_value = "5")]
         try_count: u32,
         #[arg(short, long, default_value = "43200")]
@@ -83,6 +79,12 @@ enum Commands {
         id: String,
         #[arg(short, long)]
         output: Option<String>,
+        /// List the encrypted bundle tree without downloading content.
+        #[arg(long)]
+        list: bool,
+        /// Extract one file from a bundle (use --output - for stdout).
+        #[arg(long)]
+        file: Option<String>,
     },
     Passwd {
         id: String,
@@ -628,177 +630,6 @@ async fn prove_account_login(
     Ok(())
 }
 
-/// Fetch a recipient-mode paste by proving ownership of the local account.
-/// The server issues a single-use challenge and returns it on the challenge
-/// endpoint; we solve it and present `X-Account-Proof` on `/data`. The
-/// challenge is single-use, so the body is fetched in one request rather than
-/// parallel ranges.
-async fn account_paste_get(
-    client: &Client,
-    base_url: &str,
-    id: &str,
-    output: &Option<String>,
-    recipient: Option<&PasteRecipientInfo>,
-) -> eyre::Result<()> {
-    let recipient_kid = recipient.map(|info| info.kid);
-    let password = Zeroizing::new(rpassword::prompt_password(format!(
-        "{} ",
-        "Account password:".cyan().bold()
-    ))?);
-    let (scalar, _pubkey, legacy_kid, xwing_kid) = unlock_account(&password)?;
-
-    // The salt probe already told us who this paste belongs to — check it
-    // before issuing any challenge, so a wrong account produces a clear
-    // message instead of an opaque AEAD failure.
-    if let Some(info) = recipient
-        && info.kid != legacy_kid
-        && info.kid != xwing_kid
-    {
-        let name = info.name.as_deref().unwrap_or("an unknown account");
-        eprintln!(
-            "{} This paste is encrypted to {} (0x{}). Your account is 0x{} — you are not the recipient.",
-            "Error:".red().bold(),
-            name,
-            hex(&info.kid_prefix),
-            hex(&xwing_kid[..20]),
-        );
-        return Ok(());
-    }
-
-    let data_url = format!("{}/api/paste/{}/data", base_url, id);
-
-    // Round 1: fetch a single-use challenge sealed to the paste's stored
-    // recipient public key, then present the solved proof on /data directly.
-    let challenge_resp = client
-        .get(format!("{}/api/paste/{}/challenge", base_url, id))
-        .send()
-        .await?;
-    let status = challenge_resp.status();
-    let body = challenge_resp.bytes().await?;
-    if !status.is_success() {
-        eprintln!(
-            "{} Failed to fetch challenge: {}",
-            "Error:".red().bold(),
-            status
-        );
-        return Ok(());
-    }
-    let challenge: RecipientAuthChallenge = match bitcode::decode(&body) {
-        Ok(c) => c,
-        Err(_) => {
-            eprintln!("{} Invalid challenge body.", "Error:".red().bold());
-            return Ok(());
-        }
-    };
-
-    let response_nonce = match open_challenge(
-        &scalar,
-        &challenge.challenge.ephemeral_pub,
-        &challenge.challenge.nonce,
-        &challenge.challenge.sealed,
-    ) {
-        Ok(nonce) => nonce,
-        Err(_) => {
-            eprintln!(
-                "{} Failed to solve the account challenge — wrong account password?",
-                "Error:".red().bold()
-            );
-            return Ok(());
-        }
-    };
-    let proof_kid = recipient_kid.unwrap_or(xwing_kid);
-    let proof = format!(
-        "{}:{}",
-        hex(&proof_kid[..20]),
-        base64::engine::general_purpose::STANDARD.encode(response_nonce)
-    );
-
-    // Round 2: full-body request with the proof.
-    let data_resp = client
-        .get(&data_url)
-        .header("X-Account-Proof", proof)
-        .send()
-        .await?;
-    if !data_resp.status().is_success() {
-        eprintln!(
-            "{} Failed to fetch paste: {}",
-            "Error:".red().bold(),
-            data_resp.status()
-        );
-        return Ok(());
-    }
-    let body = data_resp.bytes().await?;
-    let (frame_header, xnonce, xwing_ciphertext, ciphertext, blake3_integrity) =
-        split_paste_frame_with_nonce(&body)
-            .map_err(|e| eyre::eyre!("Invalid paste frame: {}", e))?;
-    let Some(envelope) = frame_header.recipient.clone() else {
-        eprintln!("{} Missing recipient envelope.", "Error:".red().bold());
-        return Ok(());
-    };
-    let ek_result = if let Some(kem_ciphertext) = xwing_ciphertext {
-        if recipient_kid == Some(xwing_kid) {
-            open_content_key_for_xwing_account(
-                &scalar,
-                &kem_ciphertext,
-                &envelope.nonce,
-                &envelope.sealed_cek,
-            )
-        } else {
-            open_content_key_for_legacy_xwing(
-                &scalar,
-                &kem_ciphertext,
-                &envelope.nonce,
-                &envelope.sealed_cek,
-            )
-        }
-    } else {
-        open_content_key_for_recipient(
-            &scalar,
-            &envelope.ephemeral_pub,
-            &envelope.nonce,
-            &envelope.sealed_cek,
-        )
-    };
-    let ek = match ek_result {
-        Ok(key) => key,
-        Err(e) => {
-            eprintln!(
-                "{} Failed to open content key: {}",
-                "Error:".red().bold(),
-                e
-            );
-            return Ok(());
-        }
-    };
-
-    eprintln!(
-        "{} {:.2} plain · {} chunks · {:.2} encrypted",
-        "Size:".bright_black(),
-        indicatif::HumanBytes(frame_header.total_size),
-        frame_header.total_chunks,
-        indicatif::HumanBytes(
-            (get_ciphertext_size(frame_header.total_size as usize) as u64).saturating_add(
-                if blake3_integrity {
-                    BLAKE3_COMMITMENT_CIPHERTEXT_LEN as u64
-                } else {
-                    0
-                }
-            ),
-        ),
-    );
-
-    finish_decrypt(
-        client,
-        base_url,
-        id,
-        (&frame_header, xnonce, blake3_integrity),
-        ek,
-        ciphertext.to_vec(),
-        output,
-    )
-    .await
-}
-
 fn write_new_output_file(path: &std::path::Path, data: &[u8]) -> eyre::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1073,6 +904,9 @@ fn write_paste_output(
                 stdout.write_all(decrypted)?;
                 stdout.flush()?;
             }
+            DataType::Bundle => {
+                eyre::bail!("Encrypted bundles must be downloaded through the v2 protocol path")
+            }
         }
     }
     Ok(())
@@ -1122,441 +956,31 @@ async fn main() -> eyre::Result<()> {
             burn_after_read,
             to,
         } => {
-            // Recipient mode: resolve the target account's public key first.
-            let recipient_profile = if let Some(to) = &to {
-                let resp = client
-                    .get(format!("{}/api/account/{}", base_url, to))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    eyre::bail!(
-                        "{} Failed to look up account {}: HTTP {}",
-                        "Error:".red().bold(),
-                        to,
-                        resp.status()
-                    );
-                }
-                let profile: AccountProfileResponse = bitcode::decode(&resp.bytes().await?)?;
-                if !account_id_matches_query(to, &profile.kid) {
-                    eyre::bail!("Server account profile does not match the requested recipient ID");
-                }
-                let xwing_public_key = fetch_xwing_key(&client, &base_url, &profile.kid).await?;
-                eprintln!(
-                    "{} Encrypting to account {} (0x{})",
-                    "Recipient:".cyan().bold(),
-                    profile.name,
-                    hex(&profile.kid_prefix)
-                );
-                Some((profile, xwing_public_key))
-            } else {
-                None
-            };
-
-            let password = if recipient_profile.is_none() {
-                Some(Zeroizing::new(rpassword::prompt_password(format!(
-                    "{} ",
-                    "Enter password:".cyan().bold()
-                ))?))
-            } else {
-                None
-            };
-            if let Some(password) = &password {
-                let password_confirm = Zeroizing::new(rpassword::prompt_password(format!(
-                    "{} ",
-                    "Confirm password:".cyan().bold()
-                ))?);
-                if password.as_str() != password_confirm.as_str() {
-                    eprintln!("{} Passwords do not match.", "Error:".red().bold());
-                    return Ok(());
-                }
-            }
-
-            let (content, data_type, filename) = match file.as_deref() {
-                None | Some("-") => {
-                    let mut buffer = Vec::new();
-                    io::stdin().read_to_end(&mut buffer)?;
-                    (buffer, DataType::Text, None)
-                }
-                Some(file_path) => {
-                    let data = std::fs::read(file_path)?;
-                    (
-                        data,
-                        DataType::File,
-                        PathBuf::from(file_path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .map(String::from),
-                    )
-                }
-            };
-
-            let total_enc_chunks = if content.is_empty() {
-                1
-            } else {
-                content.len().div_ceil(CHUNK_SIZE) as u32
-            };
-
-            eprintln!(
-                "{} {:.2} {} · {} encryption chunks",
-                "Input:".bright_black(),
-                indicatif::HumanBytes(content.len() as u64),
-                if data_type == DataType::Text {
-                    "(text)"
-                } else {
-                    "(file)"
+            bundle_cli::create_bundle(
+                &client,
+                &base_url,
+                bundle_cli::CreateBundleOptions {
+                    cipher: *cipher,
+                    files: file.clone(),
+                    try_count: *try_count,
+                    ttl: *ttl,
+                    burn_after_read: *burn_after_read,
+                    to: to.clone(),
                 },
-                total_enc_chunks
-            );
-
-            let content_key = Zeroizing::new(
-                generate_content_key().map_err(|e| eyre::eyre!("Key generation failed: {}", e))?,
-            );
-
-            let recipient = recipient_profile.as_ref();
-            let (
-                salt,
-                nonce,
-                password_hash,
-                key_envelope,
-                envelope,
-                recipient_pub,
-                xwing_ciphertext,
-                _xwing_shared_secret,
-            ) = if let Some((profile, xwing_public_key)) = recipient {
-                // Recipient mode: encapsulate the CEK with the recipient's X-Wing key.
-                let mut base_nonce = [0u8; 12];
-                getrandom::fill(&mut base_nonce)?;
-                let (shared_secret, kem_ciphertext, env_nonce, sealed_cek) =
-                    seal_content_key_for_xwing(xwing_public_key, &content_key)
-                        .map_err(|e| eyre::eyre!("Failed to seal content key: {}", e))?;
-                let envelope = RecipientEnvelope {
-                    recipient_kid: profile.kid,
-                    ephemeral_pub: [0; 32],
-                    nonce: env_nonce,
-                    sealed_cek,
-                };
-                (
-                    None,
-                    base_nonce,
-                    None,
-                    None,
-                    Some(envelope),
-                    Some(profile.pubkey),
-                    Some(kem_ciphertext),
-                    Some(shared_secret),
-                )
-            } else {
-                let setup =
-                    encrypt_setup(password.as_ref().map_or("", |p| p.as_str()), &content_key)
-                        .map_err(|e| eyre::eyre!("Encryption setup failed: {}", e))?;
-                let key_envelope = KeyEnvelope {
-                    wrap_nonce: setup.wrap_nonce,
-                    wrapped_key: setup.wrapped_key,
-                };
-                (
-                    Some(setup.salt),
-                    setup.base_nonce,
-                    Some(setup.password_hash),
-                    Some(key_envelope),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            };
-
-            let mut header = CreatePasteHeader {
-                nonce,
-                salt,
-                password_hash,
-                key: key_envelope,
-                try_count: if envelope.is_some() {
-                    None
-                } else {
-                    Some(*try_count)
-                },
-                ttl_seconds: Some(*ttl),
-                data_type,
-                filename,
-                content_type: None,
-                total_chunks: total_enc_chunks,
-                allow_download: true,
-                burn_after_read: *burn_after_read,
-                burn_receipt_hash: [0u8; 32],
-                recipient: envelope,
-                recipient_pub,
-            };
-
-            if *burn_after_read {
-                header.burn_receipt_hash = compute_burn_receipt(&content_key);
-            }
-
-            let xnonce = if matches!(cipher, ContentCipher::Xchacha) {
-                let mut nonce = [0; 24];
-                getrandom::fill(&mut nonce)?;
-                Some(nonce)
-            } else {
-                None
-            };
-            let header_bytes = encode_blake3_create(&Blake3CreatePasteRequest {
-                header: header.clone(),
-                xwing_ciphertext,
-                xchacha_nonce: xnonce,
-            });
-
-            let pb = make_pb(total_enc_chunks as u64, "blue", "");
-            let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
-            let results = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let encrypt_failed = std::sync::atomic::AtomicBool::new(false);
-
-            std::thread::scope(|s| {
-                let n = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4);
-                let cpt = (total_enc_chunks as usize).div_ceil(n);
-
-                for t in 0..n {
-                    let sc = t * cpt;
-                    let ec = std::cmp::min(sc + cpt, total_enc_chunks as usize);
-                    if sc >= ec {
-                        continue;
-                    }
-                    let k = *content_key;
-                    let nce = nonce;
-                    let data = &content;
-                    let done = &done;
-                    let pb = &pb;
-                    let results = &results;
-                    let encrypt_failed = &encrypt_failed;
-
-                    s.spawn(move || {
-                        let mut local = Vec::new();
-                        for i in sc..ec {
-                            let start = i * CHUNK_SIZE;
-                            let end = std::cmp::min(start + CHUNK_SIZE, data.len());
-                            let result = match xnonce {
-                                Some(nonce) => ContentCipherKind::XChaCha20Poly1305.encrypt_chunk(
-                                    &k,
-                                    &nonce,
-                                    i as u32,
-                                    &data[start..end],
-                                    &mut local,
-                                ),
-                                None => ContentCipherKind::ChaCha20Poly1305.encrypt_chunk(
-                                    &k,
-                                    &nce,
-                                    i as u32,
-                                    &data[start..end],
-                                    &mut local,
-                                ),
-                            };
-                            if result.is_err() {
-                                encrypt_failed.store(true, Ordering::Relaxed);
-                                return;
-                            }
-                            let prev = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            pb.set_position(prev as u64 + 1);
-                            pb.set_message(indicatif::HumanBytes(local.len() as u64).to_string());
-                        }
-                        results
-                            .lock()
-                            .expect("encrypt results mutex poisoned")
-                            .push((t, local));
-                    });
-                }
-            });
-
-            if encrypt_failed.load(Ordering::Relaxed) {
-                eyre::bail!("Failed to encrypt paste content");
-            }
-            let mut results = Arc::try_unwrap(results)
-                .expect("encrypt worker threads should release results")
-                .into_inner()
-                .expect("encrypt results mutex poisoned");
-            results.sort_by_key(|(t, _)| *t);
-            let mut ciphertext: Vec<u8> = results.into_iter().flat_map(|(_, buf)| buf).collect();
-            pb.finish_and_clear();
-
-            let init_response = client
-                .post(format!(
-                    "{}{}",
-                    base_url,
-                    if xnonce.is_some() {
-                        "/api/paste/xchacha"
-                    } else {
-                        "/api/paste"
-                    }
-                ))
-                .body(header_bytes)
-                .send()
-                .await?;
-
-            if !init_response.status().is_success() {
-                eprintln!(
-                    "{} Failed to initialize paste: {}",
-                    "Error:".red().bold(),
-                    init_response.status()
-                );
-                return Ok(());
-            }
-
-            let init_status = init_response.status();
-            let init_content_type = init_response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown")
-                .to_string();
-            let init_body = init_response.bytes().await?;
-            let decoded: InitPasteResponse = bitcode::decode(&init_body).map_err(|e| {
-                let preview = String::from_utf8_lossy(&init_body[..init_body.len().min(160)]);
-                eyre::eyre!(
-                    "Server returned an invalid paste-init response (HTTP {init_status}, content-type {init_content_type}); expected Mitsuzo's bitcode InitPasteResponse. Server/client protocol mismatch is likely. Response preview: {preview:?}. Decode error: {e}"
-                )
-            })?;
-            let paste_id = decoded.id;
-            let upload_token =
-                base64::engine::general_purpose::STANDARD.encode(decoded.upload_token);
-
-            let metadata = blake3_metadata_binding(
-                &paste_id,
-                &header.data_type,
-                &header.filename,
-                &header.content_type,
-                header.total_chunks,
-                content.len() as u64,
-                header.allow_download,
-                header.burn_after_read,
-            );
-            let plaintext_hash = mitsuzo_core::blake3_digest(&content)
-                .map_err(|e| eyre::eyre!("Failed to hash paste content: {e}"))?;
-            let cipher_kind = if xnonce.is_some() {
-                ContentCipherKind::XChaCha20Poly1305
-            } else {
-                ContentCipherKind::ChaCha20Poly1305
-            };
-            let content_nonce: &[u8] = xnonce.as_ref().map_or(nonce.as_slice(), |n| n.as_slice());
-            encrypt_blake3_commitment(
-                cipher_kind,
-                &content_key,
-                content_nonce,
-                Blake3CommitmentContext {
-                    paste_id: &paste_id,
-                    total_chunks: header.total_chunks,
-                    plaintext_len: content.len() as u64,
-                    metadata: &metadata,
-                },
-                &plaintext_hash,
-                &mut ciphertext,
             )
-            .map_err(|e| eyre::eyre!("Failed to encrypt file commitment: {e}"))?;
-            drop(content_key);
-
-            let chunk_info = client
-                .get(format!("{}/api/paste/{}/chunks", base_url, paste_id))
-                .send()
-                .await?;
-
-            let start_chunk = if chunk_info.status().is_success() {
-                if let Ok(body) = chunk_info.bytes().await {
-                    bitcode::decode::<ChunkInfoResponse>(&body)
-                        .map(|c| c.received)
-                        .unwrap_or(0)
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-
-            let total_up_chunks = ciphertext.len().div_ceil(UPLOAD_CHUNK_SIZE);
-
-            let pb = make_pb(total_up_chunks as u64, "cyan/blue", "({pos}/{len} chunks)");
-            pb.set_position(start_chunk as u64);
-
-            let sem = Arc::new(Semaphore::new(PARALLELISM));
-            let client = Arc::new(client);
-            let pb = Arc::new(pb);
-            let url = format!("{}/api/paste/{}/chunk", base_url, paste_id);
-            let ct = Arc::new(ciphertext);
-            let upload_token = Arc::new(upload_token);
-
-            let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut handles = Vec::new();
-            for i in start_chunk..total_up_chunks as u32 {
-                let permit = sem.clone().acquire_owned().await?;
-                let client = client.clone();
-                let pb = pb.clone();
-                let url = url.clone();
-                let ct = ct.clone();
-                let failed = failed.clone();
-                let upload_token = upload_token.clone();
-
-                handles.push(tokio::spawn(async move {
-                    let cs = i as usize * UPLOAD_CHUNK_SIZE;
-                    let ce = std::cmp::min(cs + UPLOAD_CHUNK_SIZE, ct.len());
-                    let data = ct[cs..ce].to_vec();
-                    for retry in 0..3 {
-                        let resp = client
-                            .put(format!("{}/{}", url, i))
-                            .header("X-Upload-Token", upload_token.as_str())
-                            .body(data.clone())
-                            .send()
-                            .await;
-                        match resp {
-                            Ok(r) if r.status().is_success() => {
-                                pb.inc(1);
-                                pb.set_message(indicatif::HumanBytes((ce - cs) as u64).to_string());
-                                break;
-                            }
-                            _ if retry < 2 => {
-                                tokio::time::sleep(Duration::from_secs(1 << retry)).await;
-                            }
-                            _ => {
-                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                                pb.println(format!(
-                                    "{} Chunk {} failed after 3 retries",
-                                    "Error:".red().bold(),
-                                    i
-                                ));
-                            }
-                        }
-                    }
-                    drop(permit);
-                }));
-            }
-
-            for h in handles {
-                let _ = h.await;
-            }
-            pb.finish_and_clear();
-
-            if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "{} Upload incomplete — some chunks failed.",
-                    "Error:".red().bold()
-                );
-                return Ok(());
-            }
-
-            let complete = client
-                .post(format!("{}/api/paste/{}/complete", base_url, paste_id))
-                .header("X-Upload-Token", upload_token.as_str())
-                .body(Vec::new())
-                .send()
-                .await?;
-
-            if complete.status().is_success() {
-                println!(
-                    "{} Paste created with ID: {}",
-                    "✓".green().bold(),
-                    paste_id.yellow().bold()
-                );
-            } else {
-                eprintln!("{} Failed to complete paste", "Error:".red().bold());
-            }
+            .await?;
         }
-        Commands::Get { id, output } => {
+        Commands::Get {
+            id,
+            output,
+            list,
+            file,
+        } => {
+            let get_options = bundle_cli::GetOptions {
+                output: output.clone(),
+                list: *list,
+                file: file.clone(),
+            };
             let salt_resp = client
                 .get(format!("{}/api/paste/{}/salt", base_url, id))
                 .send()
@@ -1578,12 +1002,12 @@ async fn main() -> eyre::Result<()> {
             // instead of a password: prove ownership via the account
             // challenge flow.
             if salt_info.mode == PasteAuthMode::Recipient {
-                return account_paste_get(
+                return bundle_cli::account_paste_get_entry(
                     &client,
                     &base_url,
                     id,
-                    output,
                     salt_info.recipient.as_ref(),
+                    &get_options,
                 )
                 .await;
             }
@@ -1635,6 +1059,17 @@ async fn main() -> eyre::Result<()> {
                 .get(mitsuzo_types::DOWNLOAD_TOKEN_HEADER)
                 .cloned();
             let meta_body = meta_resp.bytes().await?;
+            if meta_body.len() >= 12 && &meta_body[4..12] == ENCRYPTED_FRAME_FORMAT_MARKER {
+                return bundle_cli::download_v2_password(
+                    &client,
+                    &base_url,
+                    id,
+                    derived_key,
+                    &auth,
+                    &get_options,
+                )
+                .await;
+            }
             let (meta, xnonce, _, _, blake3_integrity) =
                 split_paste_frame_with_nonce(&meta_body)
                     .map_err(|e| eyre::eyre!("Invalid paste frame: {}", e))?;
@@ -1847,8 +1282,9 @@ async fn main() -> eyre::Result<()> {
                 return Ok(());
             }
             let key_body = key_resp.bytes().await?;
-            let envelope = match split_paste_frame_with_nonce(&key_body) {
-                Ok((hdr, _, _, _, _)) => hdr.key,
+            let envelope = match split_versioned_paste_frame(&key_body) {
+                Ok(VersionedPasteFrame::V2 { header, .. }) => header.key,
+                Ok(VersionedPasteFrame::Legacy { header, .. }) => header.key,
                 Err(e) => return Err(eyre::eyre!("Invalid paste frame: {}", e)),
             };
 

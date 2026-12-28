@@ -11,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.15.11"
+version = "0.16.0"
 license = "BSD-3-Clause"
 authors = ["hikari <me@metantesan.com>"]
 edition = "2024"
@@ -48,6 +48,12 @@ web-sys = { version = "0.3", features = [
     "Window",
     "XmlHttpRequestResponseType",
     "Performance",
+    "RequestInit",
+    "Headers",
+    "Response",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
 ] }
 gloo-file = { version = "0.4.0", features = ["futures"] }
 futures = "0.3"
@@ -57,7 +63,7 @@ unic-langid = { version = "0.9", features = ["macros"] }
 
 clap = { version = "4", features = ["derive"] }
 dirs = "7.0.0"
-reqwest = "0.13"
+reqwest = { version = "0.13", features = ["stream"] }
 rpassword = "7.5.4"
 serde_yaml = "0.9.34"
 tokio = { version = "1", features = ["full"] }
@@ -80,6 +86,7 @@ bip39 = { version = "3", default-features = false, features = ["std"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 include_dir = "0.7.4"
 mime_guess = "2"
+bytes = "1"
 zstd = { version = "0.13", default-features = false }
 uuid = { version = "1", features = ["v7"] }
 
