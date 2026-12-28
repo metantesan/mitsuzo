@@ -14,6 +14,16 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.16.1",
+            date: "2026-12-28",
+            items_en: vec![
+                "Fixed the release regression where Dioxus document head elements evaluated JavaScript through `new Function()`, which the production CSP blocks; title, metadata, and stylesheet injection now use direct DOM APIs",
+            ],
+            items_fa: vec![
+                "رفع رگرسیون نسخهٔ انتشار که در آن اجزای سرصفحهٔ سند Dioxus کد جاوااسکریپت را از طریق `new Function()` اجرا می‌کردند و CSP محیط عملیاتی آن را مسدود می‌کرد؛ عنوان، فراداده و فایل استایل اکنون مستقیماً با APIهای DOM تزریق می‌شوند",
+            ],
+        },
+        Change {
             version: "v0.16.0",
             date: "2026-12-28",
             items_en: vec![
