@@ -14,6 +14,26 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.16.0",
+            date: "2026-12-28",
+            items_en: vec![
+                "All new pastes encrypt metadata client-side: filenames, MIME and content types, directory paths, and bundle manifests are sealed with authenticated encryption under a content-key-derived metadata key; the server stores only delivery, authorization, expiry, size, and storage state",
+                "Added encrypted bundles with multiple files and nested directories, independent 8 MiB solid blocks with optional Zstd compression skipped for already-compressed media and archive formats, and authenticated file paths, sizes, BLAKE3 hashes, block indexes, and extents",
+                "Added bounded-memory streaming across 8 MiB blocks, 64 KiB content-encryption chunks, and 16 MiB transport chunks, including browser Fetch streams and a v2 end-of-stream commitment that binds paste ID, manifest hash, archive length, and archive hash",
+                "Added directory tree browsing, individual file downloads, and whole-bundle export in the browser and CLI (`get --list`, `get --file`, output directories), with explicit protocol v2 framing while legacy pastes remain readable",
+                "Split the reusable cryptographic primitives into `mitsuzo-core` and added the platform-independent `mitsuzo-bundle` crate, with expanded core, bundle, and backend regression coverage",
+                "Hardened release validation: plaintext output is staged in temporary files until final commitment verification succeeds, no-overwrite semantics are preserved, single-file bundles extract into existing directories, and browser CSP/stream parsing and cancellation cleanup are fixed",
+            ],
+            items_fa: vec![
+                "همهٔ Pasteهای جدید فراداده را در سمت کلاینت رمزنگاری می‌کنند: نام فایل‌ها، نوع MIME و محتوا، مسیر پوشه‌ها و مانیفست بسته‌ها با رمزنگاری احرازشده و کلیدی مشتق‌شده از کلید محتوا مهر می‌شوند؛ سرور فقط وضعیت تحویل، مجوز، انقضا، اندازه و ذخیره‌سازی را نگه می‌دارد",
+                "افزودن بسته‌های رمزنگاری‌شده با چندین فایل و پوشه‌های تودرتو، بلوک‌های مستقل ۸ MiB با فشرده‌سازی اختیاری Zstd که برای رسانه‌ها و آرشیوهای از قبل فشرده‌شده انجام نمی‌شود، همراه با مسیر، اندازه، هش BLAKE3، شمارهٔ بلوک و محدودهٔ فایل‌های احرازشده",
+                "افزودن استریم با حافظهٔ محدود در بلوک‌های ۸ MiB، chunkهای رمزنگاری محتوای ۶۴ KiB و chunkهای انتقال ۱۶ MiB، شامل جریان‌های Fetch مرورگر و تعهد پایان‌جریان نسخهٔ v2 که شناسهٔ Paste، هش مانیفست، طول آرشیو و هش آرشیو را به هم متصل می‌کند",
+                "افزودن مرور درخت پوشه‌ها، دانلود فایل‌های جداگانه و خروجی کل بسته در مرورگر و CLI (`get --list`، `get --file` و پوشهٔ خروجی)، همراه با قالب صریح پروتکل v2 و حفظ خوانایی Pasteهای قدیمی",
+                "جدا کردن ابتدایی‌های رمزنگاری قابل استفادهٔ مجدد در `mitsuzo-core` و افزودن crate مستقل از پلتفرم `mitsuzo-bundle`، همراه با گسترش پوشش آزمون‌های core، bundle و backend",
+                "سخت‌سازی اعتبارسنجی انتشار: خروجی متن ساده تا تأیید تعهد نهایی در فایل‌های موقت نگه داشته می‌شود، عدم بازنویسی حفظ می‌شود، بسته‌های تک‌فایلی در پوشه‌های موجود استخراج می‌شوند و مشکل CSP مرورگر، تجزیهٔ استریم و پاک‌سازی لغو رفع شد",
+            ],
+        },
+        Change {
             version: "v0.15.11",
             date: "2026-12-28",
             items_en: vec![
