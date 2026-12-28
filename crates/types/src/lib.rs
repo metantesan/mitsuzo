@@ -413,6 +413,11 @@ pub struct PasteMeta {
     pub recipient_pub: Option<[u8; 32]>,
     /// Full 32-byte SHA-256 of the recipient's public key.
     pub recipient_kid: Option<[u8; 32]>,
+    /// Opaque authenticated metadata for protocol v2. The server never parses
+    /// file names, paths, MIME types, or bundle manifests from it.
+    pub encrypted_metadata: Option<Vec<u8>>,
+    /// Exact encrypted payload size for v2 pastes.
+    pub ciphertext_size: Option<u64>,
 }
 
 pub struct PasteListing {

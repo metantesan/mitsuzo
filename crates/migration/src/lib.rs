@@ -13,6 +13,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261031_000005_recipient_xwing::Migration),
             Box::new(m20261227_000006_paste_uid_lifecycle::Migration),
             Box::new(m20261227_000007_storage_and_account_recovery::Migration),
+            Box::new(m20261228_000008_encrypted_bundle_metadata::Migration),
         ]
     }
 }
@@ -779,6 +780,64 @@ mod m20261227_000007_storage_and_account_recovery {
     }
 }
 
+mod m20261228_000008_encrypted_bundle_metadata {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m20261228_000008_encrypted_bundle_metadata"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        fn use_transaction(&self) -> Option<bool> {
+            Some(true)
+        }
+
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Pastes::Table)
+                        .add_column(ColumnDef::new(Pastes::EncryptedMetadata).binary().null())
+                        .to_owned(),
+                )
+                .await?;
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Pastes::Table)
+                        .add_column(ColumnDef::new(Pastes::ExpectedSize).big_integer().null())
+                        .to_owned(),
+                )
+                .await
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            require_empty_storage(manager).await?;
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Pastes::Table)
+                        .drop_column(Pastes::ExpectedSize)
+                        .to_owned(),
+                )
+                .await?;
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Pastes::Table)
+                        .drop_column(Pastes::EncryptedMetadata)
+                        .to_owned(),
+                )
+                .await
+        }
+    }
+}
+
 #[derive(Iden)]
 enum Pastes {
     Table,
@@ -802,6 +861,8 @@ enum Pastes {
     State,
     StorageReconciled,
     ContentNonce,
+    EncryptedMetadata,
+    ExpectedSize,
 }
 #[derive(Iden)]
 enum PasteCredentials {

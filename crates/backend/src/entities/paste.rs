@@ -23,6 +23,40 @@ pub enum PasteVersion {
     XWingHkdfSha256ChaCha20Poly1305Blake3,
     #[sea_orm(string_value = "xwing-hkdf-sha256-xchacha20poly1305-blake3")]
     XWingHkdfSha256XChaCha20Poly1305Blake3,
+    #[sea_orm(string_value = "v2-argon2id-hkdf-sha256-chacha20poly1305-encrypted-bundle")]
+    V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle,
+    #[sea_orm(string_value = "v2-argon2id-hkdf-sha256-xchacha20poly1305-encrypted-bundle")]
+    V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle,
+    #[sea_orm(string_value = "v2-xwing-hkdf-sha256-chacha20poly1305-encrypted-bundle")]
+    V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle,
+    #[sea_orm(string_value = "v2-xwing-hkdf-sha256-xchacha20poly1305-encrypted-bundle")]
+    V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle,
+}
+
+impl PasteVersion {
+    pub fn is_encrypted_bundle(&self) -> bool {
+        matches!(
+            self,
+            Self::V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle
+                | Self::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
+                | Self::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
+                | Self::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+        )
+    }
+
+    pub fn cipher_suite(&self) -> Option<mitsuzo_types::CipherSuite> {
+        match self {
+            Self::V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle
+            | Self::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle => {
+                Some(mitsuzo_types::CipherSuite::ChaCha20Poly1305)
+            }
+            Self::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
+            | Self::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle => {
+                Some(mitsuzo_types::CipherSuite::XChaCha20Poly1305)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
@@ -64,6 +98,10 @@ pub struct Model {
     pub state: PasteState,
     pub storage_reconciled: bool,
     pub content_nonce: Option<Vec<u8>>,
+    /// Encrypted v2 metadata blob. Never contains plaintext file metadata.
+    pub encrypted_metadata: Option<Vec<u8>>,
+    /// Exact encrypted content payload size for v2 pastes.
+    pub expected_size: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

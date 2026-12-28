@@ -172,6 +172,10 @@ fn upload_is_complete(model: &paste::Model, file_len: u64, mut rows: Vec<chunk::
 }
 
 fn ciphertext_size_is_complete(model: &paste::Model, file_len: u64) -> bool {
+    if let Some(expected) = model.expected_size {
+        return model.total_chunks > 0
+            && u64::try_from(expected).is_ok_and(|size| file_len == size);
+    }
     let full_cipher_chunk = mitsuzo_types::CHUNK_SIZE as u64 + 16;
     let max_size = max_cipher_len(model);
     model.total_chunks > 0 && (max_size - full_cipher_chunk + 16..=max_size).contains(&file_len)
@@ -204,6 +208,8 @@ pub(crate) fn meta_from_model(m: &paste::Model) -> Option<PasteMeta> {
         burn_after_read: m.burn_after_read,
         recipient_pub: m.recipient_pub.as_deref().and_then(arr32),
         recipient_kid: m.recipient_kid.as_deref().and_then(arr32),
+        encrypted_metadata: m.encrypted_metadata.clone(),
+        ciphertext_size: m.expected_size.and_then(|size| u64::try_from(size).ok()),
     })
 }
 
@@ -253,6 +259,9 @@ fn remaining_and_ttl(m: &paste::Model) -> (u32, u64) {
 }
 
 fn max_cipher_len(m: &paste::Model) -> u64 {
+    if let Some(expected) = m.expected_size {
+        return u64::try_from(expected).unwrap_or(0);
+    }
     let encrypted_chunks = std::cmp::max(m.total_chunks, 0) as u64;
     let commitment = if meta_from_model(m).is_some_and(|meta| meta.blake3_integrity) {
         mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN as u64
@@ -773,6 +782,8 @@ impl DataStore {
                     .map_or(header.nonce.as_slice(), |nonce| nonce.as_slice())
                     .to_vec(),
             )),
+            encrypted_metadata: Set(None),
+            expected_size: Set(None),
         })
         .on_conflict(
             OnConflict::column(paste::Column::Id)
@@ -832,6 +843,152 @@ impl DataStore {
 
         txn.commit().await.wrap_err("Failed to commit paste")?;
 
+        self.increment_stat("pastes_all_time").await;
+        self.increment_stat(&day_key("pastes_day")).await;
+        Ok(Some(uid))
+    }
+
+    /// Create a v2 encrypted-bundle paste. The server stores only auth,
+    /// lifecycle, sizes, nonce, and the opaque encrypted metadata blob.
+    pub async fn create_paste_v2(
+        &self,
+        request: &mitsuzo_types::CreatePasteV2Request,
+        upload_token_hash: &[u8; 32],
+    ) -> eyre::Result<String> {
+        let expected_size = i64::try_from(request.ciphertext_size)
+            .map_err(|_| eyre!("Ciphertext size does not fit in storage integer"))?;
+        for _ in 0..100 {
+            let candidate = {
+                let mut rng = rand::rng();
+                rng.random_range(100_000u32..1_000_000).to_string()
+            };
+            if self
+                .try_init_paste_v2(&candidate, request, expected_size, upload_token_hash)
+                .await?
+                .is_some()
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(eyre!("unable to claim a paste ID after 100 attempts"))
+    }
+
+    async fn try_init_paste_v2(
+        &self,
+        id: &str,
+        request: &mitsuzo_types::CreatePasteV2Request,
+        expected_size: i64,
+        upload_token_hash: &[u8; 32],
+    ) -> eyre::Result<Option<String>> {
+        use mitsuzo_types::CipherSuite;
+        let expiration_timestamp = match request.ttl_seconds {
+            Some(ttl) if ttl > 0 => (epoch_secs() + u64::from(ttl)) as i64,
+            _ => 0,
+        };
+        let uid = Uuid::now_v7().to_string();
+        let version = match (request.recipient.is_some(), request.cipher) {
+            (false, CipherSuite::ChaCha20Poly1305) => {
+                paste::PasteVersion::V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle
+            }
+            (false, CipherSuite::XChaCha20Poly1305) => {
+                paste::PasteVersion::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
+            }
+            (true, CipherSuite::ChaCha20Poly1305) => {
+                paste::PasteVersion::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
+            }
+            (true, CipherSuite::XChaCha20Poly1305) => {
+                paste::PasteVersion::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+            }
+        };
+        let txn = self
+            .db
+            .begin()
+            .await
+            .wrap_err("Failed to begin transaction")?;
+        let inserted = paste::Entity::insert(paste::ActiveModel {
+            uid: Set(uid.clone()),
+            version: Set(version),
+            id: Set(id.to_owned()),
+            try_count: Set(request.try_count.unwrap_or(0) as i32),
+            expiration_timestamp: Set(expiration_timestamp),
+            data_type: Set(encode(&DataType::Bundle)),
+            filename: Set(None),
+            content_type: Set(None),
+            total_chunks: Set(request.total_chunks as i32),
+            received_chunks: Set(0),
+            allow_download: Set(request.allow_download),
+            burn_after_read: Set(request.burn_after_read),
+            recipient_pub: Set(request.recipient_pub.map(|value| value.to_vec())),
+            recipient_kid: Set(request
+                .recipient
+                .as_ref()
+                .map(|recipient| recipient.recipient_kid.to_vec())),
+            burn_receipt_hash: Set(request.burn_receipt_hash.to_vec()),
+            burned: Set(false),
+            upload_token_hash: Set(Some(upload_token_hash.to_vec())),
+            state: Set(paste::PasteState::Uploading),
+            storage_reconciled: Set(true),
+            content_nonce: Set(Some(request.nonce.clone())),
+            encrypted_metadata: Set(Some(request.encrypted_metadata.clone())),
+            expected_size: Set(Some(expected_size)),
+        })
+        .on_conflict(
+            OnConflict::column(paste::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(&txn)
+        .await
+        .wrap_err("Failed to insert paste")?;
+
+        if inserted == 0 {
+            txn.rollback().await?;
+            return Ok(None);
+        }
+
+        if request.recipient.is_none() {
+            credential::ActiveModel {
+                paste_uid: Set(uid.clone()),
+                salt: Set(request.salt.map(|value| value.to_vec())),
+                password_hash: Set(request.password_hash.map(|value| value.to_vec())),
+                wrap_nonce: Set(request.key.as_ref().map(|key| key.wrap_nonce.to_vec())),
+                wrapped_key: Set(request.key.as_ref().map(|key| key.wrapped_key.to_vec())),
+            }
+            .insert(&txn)
+            .await
+            .wrap_err("Failed to insert paste credentials")?;
+        }
+
+        if let Some(recipient) = &request.recipient {
+            recipient::ActiveModel {
+                paste_uid: Set(uid.clone()),
+                recipient_kid: Set(recipient.recipient_kid.to_vec()),
+                ephemeral_pub: Set(recipient.ephemeral_pub.to_vec()),
+                nonce: Set(recipient.nonce.to_vec()),
+                sealed_cek: Set(recipient.sealed_cek.to_vec()),
+                xwing_ciphertext: Set(request.xwing_ciphertext.clone()),
+            }
+            .insert(&txn)
+            .await
+            .wrap_err("Failed to insert recipient envelope")?;
+
+            let listing = PasteInboxListing {
+                id: id.to_owned(),
+                data_type: DataType::Bundle,
+                filename: None,
+                created_at: epoch_secs(),
+            };
+            recipient_inbox::ActiveModel {
+                recipient_kid: Set(recipient.recipient_kid.to_vec()),
+                paste_uid: Set(uid.clone()),
+                listing: Set(encode(&listing)),
+            }
+            .insert(&txn)
+            .await
+            .wrap_err("Failed to insert recipient inbox listing")?;
+        }
+
+        txn.commit().await.wrap_err("Failed to commit paste")?;
         self.increment_stat("pastes_all_time").await;
         self.increment_stat(&day_key("pastes_day")).await;
         Ok(Some(uid))

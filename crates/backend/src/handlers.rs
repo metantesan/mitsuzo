@@ -10,16 +10,19 @@ use base64::{Engine as _, engine::general_purpose};
 use bitcode::{decode, encode};
 use futures::stream::{self, StreamExt};
 use mitsuzo_core::{
-    KeyEncapsulation, XWING_PUBLIC_KEY_SIZE, XWingKeyEncapsulation, generate_x25519_keypair,
-    get_plaintext_size, kid_from_xwing_pubkey, seal_challenge, sha256_digest,
+    KeyEncapsulation, MAX_ENCRYPTED_METADATA_LEN, XWING_PUBLIC_KEY_SIZE, XWingKeyEncapsulation,
+    generate_x25519_keypair, get_plaintext_size, kid_from_xwing_pubkey, seal_challenge,
+    sha256_digest,
 };
 use mitsuzo_types::{
     AccountProfileResponse, AccountRecord, AccountRegistrationChallenge, AccountRegistrationProof,
     AccountXWingKeyRequest, AccountXWingKeyResponse, CHUNK_SIZE, ChallengeResponse,
-    ChangeNameRequest, ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, FailedAttempt,
-    GetPasteHeader, GetSaltResponse, GetStatsResponse, InboxResponse, InitPasteResponse,
-    PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
-    RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
+    ChangeNameRequest, ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader,
+    CreatePasteV2Request, ENCRYPTED_CREATE_FORMAT_MARKER, ENCRYPTED_METADATA_MAGIC, FailedAttempt,
+    GetPasteHeader, GetPasteV2Header, GetSaltResponse, GetStatsResponse, InboxResponse,
+    InitPasteResponse, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, PasteAuthMode, PasteRecipientInfo,
+    RecipientAuthChallenge, RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
+    v2_commitment_ciphertext_len,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -275,6 +278,9 @@ fn remaining_from_model(model: &crate::entities::paste::Model) -> (u32, u64) {
 
 fn max_cipher_len_for_paste(model: &crate::entities::paste::Model) -> Option<u64> {
     let meta = crate::db::meta_from_model(model)?;
+    if model.version.is_encrypted_bundle() {
+        return meta.ciphertext_size;
+    }
     let chunks = u64::from(meta.total_chunks);
     let commitment = if meta.blake3_integrity {
         mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN as u64
@@ -367,6 +373,10 @@ pub async fn init_paste(
     let ip = client_ip.0;
     if !state.limiter.check(&format!("init:{}", ip), 10, 60).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    if body.starts_with(ENCRYPTED_CREATE_FORMAT_MARKER) {
+        return init_paste_v2(&state, &body).await;
     }
 
     let (mut header, xchacha_nonce, xwing_ciphertext, blake3_integrity) = if body
@@ -492,6 +502,130 @@ pub async fn init_paste(
 
     info!(id = %id_str, "paste initialized");
 
+    Ok(encode(&InitPasteResponse {
+        id: id_str,
+        upload_token,
+    }))
+}
+
+async fn init_paste_v2(state: &AppState, body: &[u8]) -> Result<Vec<u8>, StatusCode> {
+    if body.len() < 8 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let request: CreatePasteV2Request = decode(&body[8..]).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if request.protocol_version != PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+        || request.cipher.nonce_len() != request.nonce.len()
+        || (request.nonce.len() != 12 && request.nonce.len() != 24)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if request.total_chunks == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let commitment_len = v2_commitment_ciphertext_len(6) as u64;
+    let overhead = u64::from(request.total_chunks)
+        .checked_mul(16)
+        .and_then(|value| value.checked_add(commitment_len))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if request.ciphertext_size < overhead {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let archive_len = request.ciphertext_size - overhead;
+    let max_archive = u64::from(request.total_chunks)
+        .checked_mul(CHUNK_SIZE as u64)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let min_archive = if request.total_chunks == 1 {
+        0
+    } else {
+        (u64::from(request.total_chunks) - 1)
+            .checked_mul(CHUNK_SIZE as u64)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(StatusCode::BAD_REQUEST)?
+    };
+    if archive_len < min_archive || archive_len > max_archive {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let max_ciphertext = state
+        .config
+        .max_file_size
+        .saturating_add(
+            (state.config.max_file_size / CHUNK_SIZE as u64)
+                .saturating_add(2)
+                .saturating_mul(16),
+        )
+        .saturating_add(4096);
+    if request.ciphertext_size > max_ciphertext {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if request.encrypted_metadata.is_empty()
+        || request.encrypted_metadata.len() > MAX_ENCRYPTED_METADATA_LEN + 50
+        || !request
+            .encrypted_metadata
+            .starts_with(ENCRYPTED_METADATA_MAGIC)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let recipient_mode = request.recipient.is_some();
+    let password_mode = match (&request.salt, &request.password_hash, &request.key) {
+        (Some(_), Some(_), Some(_)) => true,
+        (None, None, None) => false,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    if recipient_mode == password_mode {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if recipient_mode {
+        let Some(recipient_pub) = request.recipient_pub else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let Some(recipient) = &request.recipient else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let Some(ciphertext) = request.xwing_ciphertext.as_ref() else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        if ciphertext.len() != mitsuzo_core::XWING_CIPHERTEXT_SIZE {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let account = state
+            .db
+            .get_account_by_kid(&recipient.recipient_kid)
+            .await
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if account.pubkey != recipient_pub
+            || account
+                .xwing_pubkey
+                .as_deref()
+                .is_none_or(|key| kid_from_xwing_pubkey(key) != account.kid)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    } else {
+        if request.xwing_ciphertext.is_some() || request.recipient_pub.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        match request.try_count {
+            Some(count) if count > 0 && count <= 100 => {}
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+
+    let mut request = request;
+    request.ttl_seconds = match request.ttl_seconds {
+        Some(ttl) if ttl > 0 => Some(ttl.min(state.config.max_ttl_seconds.max(1))),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let mut upload_token = [0u8; 32];
+    getrandom::fill(&mut upload_token).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let upload_token_hash = sha256(&upload_token);
+    let id_str = state
+        .db
+        .create_paste_v2(&request, &upload_token_hash)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    info!(id = %id_str, protocol = 2, "encrypted bundle paste initialized");
     Ok(encode(&InitPasteResponse {
         id: id_str,
         upload_token,
@@ -706,6 +840,9 @@ pub(crate) async fn get_paste(
         .await
         .filter(crate::db::is_downloadable)
         .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
+    if paste.version.is_encrypted_bundle() {
+        return Err(ApiError::Status(StatusCode::NOT_FOUND));
+    }
     let password_hash = authenticate_password(&state, &paste, &headers, &client_ip.0).await?;
     let nonce = state
         .db
@@ -1045,25 +1182,6 @@ pub(crate) async fn get_paste_data(
         .get_nonce(&paste.uid)
         .await
         .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
-    let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
-        Some(
-            nonce
-                .as_slice()
-                .try_into()
-                .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
-        )
-    } else {
-        None
-    };
-    let nonce_arr: [u8; 12] = nonce
-        .get(..12)
-        .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?
-        .try_into()
-        .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    if nonce.len() != 12 && xchacha_nonce.is_none() {
-        return Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
-    }
-
     let content = state
         .db
         .open_finalized_content(&paste.uid, password_binding)
@@ -1071,43 +1189,92 @@ pub(crate) async fn get_paste_data(
     let file_len = content.len;
     let file = content.file;
     state.db.increment_success().await;
-
     let (try_count, ttl) = remaining_from_model(&paste);
-    let frame_header = GetPasteHeader {
-        id: paste.id.clone(),
-        nonce: nonce_arr,
-        data_type: meta.data_type.clone(),
-        filename: meta.filename.clone(),
-        content_type: meta.content_type.clone(),
-        total_size: get_plaintext_size(
-            meta.total_chunks,
-            (file_len as usize)
-                .checked_sub(if meta.blake3_integrity {
-                    mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN
-                } else {
-                    0
-                })
-                .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
-        )
-        .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?
-            as u64,
-        total_chunks: meta.total_chunks,
-        allow_download: meta.allow_download,
-        key: content.key,
-        try_count,
-        ttl,
-        burn_after_read: meta.burn_after_read,
-        recipient: recipient_envelope,
-    };
     let xwing_ciphertext = state.db.get_xwing_ciphertext(&paste.uid).await;
-    let frame = if meta.blake3_integrity {
-        frame_header.encode_blake3_frame(xwing_ciphertext, xchacha_nonce)
-    } else if let Some(kem_ciphertext) = xwing_ciphertext {
-        frame_header.encode_xwing_frame(kem_ciphertext, xchacha_nonce)
+
+    let frame = if paste.version.is_encrypted_bundle() {
+        let cipher = paste
+            .version
+            .cipher_suite()
+            .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        if nonce.len() != cipher.nonce_len() {
+            return Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        let encrypted_metadata = meta
+            .encrypted_metadata
+            .clone()
+            .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        let frame_header = GetPasteV2Header {
+            protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+            id: paste.id.clone(),
+            cipher,
+            nonce,
+            total_chunks: meta.total_chunks,
+            ciphertext_size: file_len,
+            allow_download: meta.allow_download,
+            key: content.key,
+            try_count,
+            ttl,
+            burn_after_read: meta.burn_after_read,
+            recipient: recipient_envelope,
+            xwing_ciphertext,
+            encrypted_metadata,
+        };
+        frame_header.encode_v2_frame()
     } else {
-        match xchacha_nonce {
-            Some(nonce) => frame_header.encode_xchacha_frame(&nonce),
-            None => frame_header.encode_frame(),
+        let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
+            Some(
+                nonce
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
+            )
+        } else {
+            None
+        };
+        let nonce_arr: [u8; 12] = nonce
+            .get(..12)
+            .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?
+            .try_into()
+            .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        if nonce.len() != 12 && xchacha_nonce.is_none() {
+            return Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        let frame_header = GetPasteHeader {
+            id: paste.id.clone(),
+            nonce: nonce_arr,
+            data_type: meta.data_type.clone(),
+            filename: meta.filename.clone(),
+            content_type: meta.content_type.clone(),
+            total_size: get_plaintext_size(
+                meta.total_chunks,
+                (file_len as usize)
+                    .checked_sub(if meta.blake3_integrity {
+                        mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN
+                    } else {
+                        0
+                    })
+                    .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
+            )
+            .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?
+                as u64,
+            total_chunks: meta.total_chunks,
+            allow_download: meta.allow_download,
+            key: content.key,
+            try_count,
+            ttl,
+            burn_after_read: meta.burn_after_read,
+            recipient: recipient_envelope,
+        };
+        if meta.blake3_integrity {
+            frame_header.encode_blake3_frame(xwing_ciphertext, xchacha_nonce)
+        } else if let Some(kem_ciphertext) = xwing_ciphertext {
+            frame_header.encode_xwing_frame(kem_ciphertext, xchacha_nonce)
+        } else {
+            match xchacha_nonce {
+                Some(nonce) => frame_header.encode_xchacha_frame(&nonce),
+                None => frame_header.encode_frame(),
+            }
         }
     };
     let frame_len = frame.len() as u64;

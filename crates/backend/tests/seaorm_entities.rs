@@ -62,6 +62,8 @@ async fn normalized_entities_round_trip() {
         state: Set(paste::PasteState::Finalized),
         storage_reconciled: Set(true),
         content_nonce: Set(None),
+        encrypted_metadata: Set(None),
+        expected_size: Set(None),
     }
     .insert(&db)
     .await
@@ -170,6 +172,8 @@ async fn recipient_entities_store_normalized_inbox_data() {
         state: Set(paste::PasteState::Finalized),
         storage_reconciled: Set(true),
         content_nonce: Set(None),
+        encrypted_metadata: Set(None),
+        expected_size: Set(None),
     }
     .insert(&db)
     .await
