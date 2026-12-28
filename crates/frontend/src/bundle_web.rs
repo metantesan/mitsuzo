@@ -16,7 +16,7 @@ use mitsuzo_core::{
 use mitsuzo_types::{GetPasteV2Header, v2_commitment_ciphertext_len};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{ReadableStreamDefaultReader, ReadableStreamReadResult, RequestInit, Response};
+use web_sys::{ReadableStreamDefaultReader, RequestInit, Response};
 
 #[derive(Clone, PartialEq)]
 pub struct WebFile {
@@ -243,13 +243,13 @@ pub async fn next_stream_chunk(
     let value = JsFuture::from(reader.read())
         .await
         .map_err(|error| format!("Stream read failed: {error:?}"))?;
-    let result: ReadableStreamReadResult = value
-        .dyn_into()
-        .map_err(|_| "Invalid stream read result".to_string())?;
-    if result.get_done().unwrap_or(false) {
+    let done = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("done"))
+        .map_err(|error| format!("Invalid stream read result: {error:?}"))?;
+    if done.as_bool().unwrap_or(false) {
         return Ok(None);
     }
-    let value = result.get_value();
+    let value = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("value"))
+        .map_err(|error| format!("Invalid stream read value: {error:?}"))?;
     if value.is_null() || value.is_undefined() {
         return Ok(Some(Vec::new()));
     }

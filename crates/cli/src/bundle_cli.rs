@@ -27,7 +27,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const UPLOAD_CHUNK_SIZE: usize = mitsuzo_types::UPLOAD_CHUNK_SIZE;
 const CHUNK_SIZE: usize = mitsuzo_types::CHUNK_SIZE;
@@ -787,7 +788,89 @@ fn validate_bundle_path(path: &str) -> eyre::Result<()> {
     mitsuzo_bundle::validate_path(path).map_err(|error| eyre::eyre!(error.to_string()))
 }
 
-fn create_output_file(path: &Path) -> eyre::Result<File> {
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempPath {
+    path: PathBuf,
+    directory: bool,
+}
+
+impl TempPath {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let result = if self.directory {
+            std::fs::remove_dir_all(&self.path)
+        } else {
+            std::fs::remove_file(&self.path)
+        };
+        let _ = result;
+    }
+}
+
+fn temp_candidate(parent: &Path, label: &str) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        ".mitsuzo-{label}-{}-{nanos}-{counter}.tmp",
+        std::process::id()
+    ))
+}
+
+fn create_temp_file_in(parent: &Path, label: &str) -> eyre::Result<(TempPath, File)> {
+    std::fs::create_dir_all(parent)?;
+    for _ in 0..100 {
+        let path = temp_candidate(parent, label);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                return Ok((
+                    TempPath {
+                        path,
+                        directory: false,
+                    },
+                    file,
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    eyre::bail!("Failed to allocate a temporary output file")
+}
+
+fn create_temp_dir_in(parent: &Path, label: &str) -> eyre::Result<TempPath> {
+    std::fs::create_dir_all(parent)?;
+    for _ in 0..100 {
+        let path = temp_candidate(parent, label);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                return Ok(TempPath {
+                    path,
+                    directory: true,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    eyre::bail!("Failed to allocate a temporary output directory")
+}
+
+fn open_new_output_file(path: &Path) -> eyre::Result<File> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -812,18 +895,125 @@ fn create_output_file(path: &Path) -> eyre::Result<File> {
     })
 }
 
+fn refuse_overwrite(path: &Path) -> eyre::Report {
+    eyre::eyre!(
+        "Refusing to overwrite existing file '{}'; choose another output path",
+        path.display()
+    )
+}
+
+/// Publish a fully validated temporary file without overwriting an existing
+/// destination. The temporary source is removed by its `TempPath` guard.
+fn publish_temp_file(source: &Path, target: &Path) -> eyre::Result<()> {
+    if target.exists() {
+        return Err(refuse_overwrite(target));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::hard_link(source, target) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(refuse_overwrite(target));
+        }
+        Err(_) => {}
+    }
+    let mut input = File::open(source)?;
+    let mut output = open_new_output_file(target)?;
+    if let Err(error) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+        drop(output);
+        let _ = std::fs::remove_file(target);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Publish a validated temporary bundle directory. New destinations are
+/// atomically renamed; existing directories receive files only after a full
+/// no-overwrite preflight, with partial publications cleaned up on failure.
+fn publish_temp_bundle(
+    temp_root: &Path,
+    target_root: &Path,
+    manifest: &BundleManifest,
+) -> eyre::Result<()> {
+    if target_root.exists() && !target_root.is_dir() {
+        return Err(refuse_overwrite(target_root));
+    }
+    if !target_root.exists() {
+        if let Some(parent) = target_root.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(temp_root, target_root) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !target_root.is_dir() {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+    for file in &manifest.files {
+        let target = safe_output_path(target_root, &file.path)?;
+        if target.exists() {
+            return Err(refuse_overwrite(&target));
+        }
+        let mut ancestor = target.parent();
+        while let Some(directory) = ancestor {
+            if directory == target_root {
+                break;
+            }
+            if directory.exists() && !directory.is_dir() {
+                eyre::bail!(
+                    "Cannot extract '{}': parent '{}' is not a directory",
+                    file.path,
+                    directory.display()
+                );
+            }
+            ancestor = directory.parent();
+        }
+    }
+    for directory in &manifest.directories {
+        let target = safe_output_path(target_root, directory)?;
+        if target.exists() && !target.is_dir() {
+            eyre::bail!(
+                "Cannot extract directory '{}': a non-directory already exists",
+                directory
+            );
+        }
+    }
+    let mut published: Vec<PathBuf> = Vec::new();
+    let result = (|| -> eyre::Result<()> {
+        for directory in &manifest.directories {
+            std::fs::create_dir_all(safe_output_path(target_root, directory)?)?;
+        }
+        for file in &manifest.files {
+            let source = safe_output_path(temp_root, &file.path)?;
+            let target = safe_output_path(target_root, &file.path)?;
+            publish_temp_file(&source, &target)?;
+            published.push(target);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in published.iter().rev() {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 enum OutputSink {
-    Stdout(std::io::Stdout),
     File(File),
 }
 
 impl OutputSink {
     fn write_all(&mut self, data: &[u8]) -> eyre::Result<()> {
         match self {
-            Self::Stdout(stdout) => {
-                stdout.write_all(data)?;
-                Ok(())
-            }
             Self::File(file) => {
                 file.write_all(data)?;
                 Ok(())
@@ -833,16 +1023,37 @@ impl OutputSink {
 
     fn finish(self) -> eyre::Result<()> {
         match self {
-            Self::Stdout(mut stdout) => {
-                stdout.flush()?;
-                Ok(())
-            }
             Self::File(file) => {
                 file.sync_all()?;
                 Ok(())
             }
         }
     }
+}
+
+fn resolve_single_output(
+    output: Option<&str>,
+    kind: BundleKind,
+    file_selected: bool,
+    basename: &str,
+) -> Option<PathBuf> {
+    let wants_stdout =
+        output == Some("-") || (output.is_none() && kind == BundleKind::Text && !file_selected);
+    if wants_stdout {
+        return None;
+    }
+    let target = match output {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if path.is_dir() {
+                path.join(basename)
+            } else {
+                path
+            }
+        }
+        None => PathBuf::from(basename),
+    };
+    Some(target)
 }
 
 fn print_extract_summary(target: &str) {
@@ -885,8 +1096,6 @@ async fn pump_v2_payload(
         eyre::bail!("Frame paste ID does not match requested paste");
     }
 
-    // `prepare_export` returns a description only for printing; the actual
-    // single-file sink is created below so setup stays next to consumption.
     let single_selection = if let Some(requested) = options.file.as_deref() {
         Some(
             manifest
@@ -901,42 +1110,47 @@ async fn pump_v2_payload(
         None
     };
 
+    let mut single_temp: Option<TempPath> = None;
     let mut single_sink: Option<OutputSink> = None;
-    let single_target: String;
-    let mut single_created_path: Option<PathBuf> = None;
-    let mut whole_targets: Vec<PathBuf> = Vec::new();
-    let mut whole_created: Vec<PathBuf> = Vec::new();
+    let mut single_target_path: Option<PathBuf> = None;
+    let mut single_to_stdout = false;
+    let mut whole_temp: Option<TempPath> = None;
+    let mut whole_target_root: Option<PathBuf> = None;
     let mut whole_active: Option<(usize, OutputSink)> = None;
-    let mut whole_root: Option<PathBuf> = None;
+    let single_target: String;
 
     if let Some(index) = single_selection {
         let file = &manifest.files[index];
-        match options.output.as_deref() {
-            Some("-") => {
-                single_sink = Some(OutputSink::Stdout(std::io::stdout()));
-                single_target = "stdout".to_string();
+        let basename = file
+            .path
+            .rsplit('/')
+            .next()
+            .ok_or_else(|| eyre::eyre!("Invalid file path"))?;
+        let target = resolve_single_output(
+            options.output.as_deref(),
+            manifest.kind,
+            options.file.is_some(),
+            basename,
+        );
+        if let Some(target) = target {
+            if target.exists() {
+                return Err(refuse_overwrite(&target));
             }
-            Some(path) => {
-                let path = PathBuf::from(path);
-                single_sink = Some(OutputSink::File(create_output_file(&path)?));
-                single_target = path.display().to_string();
-                single_created_path = Some(path);
-            }
-            None if manifest.kind == BundleKind::Text && options.file.is_none() => {
-                single_sink = Some(OutputSink::Stdout(std::io::stdout()));
-                single_target = "stdout".to_string();
-            }
-            None => {
-                let basename = file
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .ok_or_else(|| eyre::eyre!("Invalid file path"))?;
-                let path = PathBuf::from(basename);
-                single_sink = Some(OutputSink::File(create_output_file(&path)?));
-                single_target = path.display().to_string();
-                single_created_path = Some(path);
-            }
+            let parent = target
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (temp, handle) = create_temp_file_in(parent, "file")?;
+            single_temp = Some(temp);
+            single_sink = Some(OutputSink::File(handle));
+            single_target_path = Some(target.clone());
+            single_target = target.display().to_string();
+        } else {
+            let (temp, handle) = create_temp_file_in(&std::env::temp_dir(), "stdout")?;
+            single_temp = Some(temp);
+            single_sink = Some(OutputSink::File(handle));
+            single_to_stdout = true;
+            single_target = "stdout".to_string();
         }
     } else {
         let root = match options.output.as_deref() {
@@ -944,16 +1158,17 @@ async fn pump_v2_payload(
             Some(path) => PathBuf::from(path),
             None => PathBuf::from(format!("paste_{target_id}")),
         };
-        std::fs::create_dir_all(&root)?;
-        for directory in &manifest.directories {
-            let path = safe_output_path(&root, directory)?;
-            std::fs::create_dir_all(&path)?;
+        if root.exists() && !root.is_dir() {
+            return Err(refuse_overwrite(&root));
         }
-        for file in &manifest.files {
-            whole_targets.push(safe_output_path(&root, &file.path)?);
-        }
-        single_target = format!("{}", root.display());
-        whole_root = Some(root);
+        let parent = root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp = create_temp_dir_in(parent, "export")?;
+        whole_temp = Some(temp);
+        whole_target_root = Some(root.clone());
+        single_target = root.display().to_string();
     }
 
     let selected_path = single_selection.map(|index| manifest.files[index].path.as_str());
@@ -977,12 +1192,17 @@ async fn pump_v2_payload(
                             .finish()
                             .map_err(|error| mitsuzo_bundle::BundleError::Io(error.to_string()))?;
                     }
-                    let target = whole_targets[chunk.file_index].clone();
+                    let temp_root = whole_temp
+                        .as_ref()
+                        .expect("whole export temp directory")
+                        .path();
+                    let target =
+                        safe_output_path(temp_root, &manifest.files[chunk.file_index].path)
+                            .map_err(|error| mitsuzo_bundle::BundleError::Io(error.to_string()))?;
                     let sink = OutputSink::File(
-                        create_output_file(&target)
+                        open_new_output_file(&target)
                             .map_err(|error| mitsuzo_bundle::BundleError::Io(error.to_string()))?,
                     );
-                    whole_created.push(target);
                     whole_active = Some((chunk.file_index, sink));
                 }
                 if let Some((_, sink)) = whole_active.as_mut() {
@@ -1037,10 +1257,9 @@ async fn pump_v2_payload(
     }
 
     if let Some(error) = error_after_partial {
-        cleanup_outputs(&single_created_path, &whole_created);
         return Err(error);
     }
-    let verification: eyre::Result<([u8; 32], mitsuzo_bundle::ExtractionSummary)> = (|| {
+    let verification: eyre::Result<()> = (|| {
         if received != expected_total || data_remaining != 0 || commitment.len() != commitment_len {
             eyre::bail!("Ciphertext was truncated or had the wrong length");
         }
@@ -1064,17 +1283,17 @@ async fn pump_v2_payload(
         if summary.archive_hash != committed_archive_hash {
             eyre::bail!("Archive hash does not match authenticated commitment");
         }
-        Ok((committed_archive_hash, summary))
+        Ok(())
     })();
     if let Err(error) = verification {
         if let Some((_, sink)) = whole_active.take() {
             let _ = sink.finish();
         }
-        cleanup_outputs(&single_created_path, &whole_created);
         return Err(error);
     }
 
-    // Finalize sinks and create empty files that carried no extents.
+    // Finish temporary outputs, then publish only after the final commitment
+    // has authenticated the metadata, archive hash, and every file hash.
     if let Some(sink) = single_sink.take() {
         sink.finish()?;
     }
@@ -1082,20 +1301,46 @@ async fn pump_v2_payload(
         sink.finish()?;
     }
     if single_selection.is_none() {
-        for (index, file) in manifest.files.iter().enumerate() {
+        let temp_root = whole_temp
+            .as_ref()
+            .expect("whole export temp directory")
+            .path();
+        for file in &manifest.files {
             if file.size != 0 {
                 continue;
             }
-            let target = &whole_targets[index];
-            if !whole_created.iter().any(|path| path == target) {
-                create_output_file(target)?;
-                whole_created.push(target.clone());
+            let target = safe_output_path(temp_root, &file.path)?;
+            open_new_output_file(&target)?;
+        }
+    }
+
+    match single_selection {
+        Some(_) => {
+            let temp = single_temp
+                .as_ref()
+                .expect("single output temp file")
+                .path();
+            if single_to_stdout {
+                let mut input = File::open(temp)?;
+                let mut stdout = std::io::stdout().lock();
+                std::io::copy(&mut input, &mut stdout)?;
+                stdout.flush()?;
+            } else {
+                let target = single_target_path
+                    .as_ref()
+                    .expect("single output target path");
+                publish_temp_file(temp, target)?;
             }
         }
-        for directory in &manifest.directories {
-            if let Some(root) = whole_root.as_ref() {
-                std::fs::create_dir_all(safe_output_path(root, directory)?)?;
-            }
+        None => {
+            let temp = whole_temp
+                .as_ref()
+                .expect("whole export temp directory")
+                .path();
+            let root = whole_target_root
+                .as_ref()
+                .expect("whole export target directory");
+            publish_temp_bundle(temp, root, manifest)?;
         }
     }
     print_extract_summary(&single_target);
@@ -1118,15 +1363,6 @@ async fn pump_v2_payload(
         }
     }
     Ok(())
-}
-
-fn cleanup_outputs(single: &Option<PathBuf>, whole: &[PathBuf]) {
-    if let Some(path) = single {
-        let _ = std::fs::remove_file(path);
-    }
-    for path in whole {
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1436,4 +1672,154 @@ pub async fn account_paste_get_entry(
         options,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mitsuzo-bundle-cli-{name}-{}-{}",
+            std::process::id(),
+            temp_candidate(Path::new("."), name)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn publish_temp_file_preserves_no_overwrite_and_cleans_temp() {
+        let dir = test_dir("no-overwrite");
+        let source_path = dir.join("temp.bin");
+        std::fs::write(&source_path, b"new contents").expect("write source");
+        let temp = TempPath {
+            path: source_path.clone(),
+            directory: false,
+        };
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"existing").expect("write existing");
+        let error = publish_temp_file(temp.path(), &target).expect_err("must refuse overwrite");
+        assert!(error.to_string().contains("Refusing to overwrite"));
+        assert_eq!(std::fs::read(&target).expect("read existing"), b"existing");
+        drop(temp);
+        assert!(!source_path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn publish_temp_file_creates_new_target_from_temp() {
+        let dir = test_dir("publish-new");
+        let source_path = dir.join("temp.bin");
+        std::fs::write(&source_path, b"validated contents").expect("write source");
+        let temp = TempPath {
+            path: source_path.clone(),
+            directory: false,
+        };
+        let target = dir.join("nested").join("target.bin");
+        publish_temp_file(temp.path(), &target).expect("publish");
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"validated contents"
+        );
+        drop(temp);
+        assert!(!source_path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn publish_temp_bundle_refuses_conflicts_without_partial_writes() {
+        let dir = test_dir("bundle-conflict");
+        let temp_root = dir.join("temp-bundle");
+        let target_root = dir.join("target-bundle");
+        let manifest = BundleManifest {
+            version: mitsuzo_bundle::BUNDLE_FORMAT_VERSION,
+            kind: BundleKind::Files,
+            directories: vec!["empty".into()],
+            files: vec![mitsuzo_bundle::BundleFile {
+                path: "a.txt".into(),
+                size: 3,
+                hash: mitsuzo_core::blake3_digest(b"one").expect("hash"),
+                content_type: "text/plain".into(),
+                extents: Vec::new(),
+            }],
+            blocks: Vec::new(),
+            total_uncompressed_size: 3,
+            archive_size: 0,
+        };
+        std::fs::create_dir_all(temp_root.join("empty")).expect("temp dirs");
+        std::fs::write(temp_root.join("a.txt"), b"one").expect("temp file");
+        std::fs::create_dir_all(&target_root).expect("target dir");
+        std::fs::write(target_root.join("a.txt"), b"existing").expect("existing file");
+        let error = publish_temp_bundle(&temp_root, &target_root, &manifest)
+            .expect_err("must refuse conflict");
+        assert!(error.to_string().contains("Refusing to overwrite"));
+        assert_eq!(
+            std::fs::read(target_root.join("a.txt")).expect("read existing"),
+            b"existing"
+        );
+        assert!(!target_root.join("empty").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn publish_temp_bundle_moves_new_root_atomically() {
+        let dir = test_dir("bundle-publish");
+        let temp_root = dir.join("temp-bundle");
+        let target_root = dir.join("target-bundle");
+        let manifest = BundleManifest {
+            version: mitsuzo_bundle::BUNDLE_FORMAT_VERSION,
+            kind: BundleKind::Files,
+            directories: vec!["empty".into()],
+            files: vec![mitsuzo_bundle::BundleFile {
+                path: "a.txt".into(),
+                size: 3,
+                hash: mitsuzo_core::blake3_digest(b"one").expect("hash"),
+                content_type: "text/plain".into(),
+                extents: Vec::new(),
+            }],
+            blocks: Vec::new(),
+            total_uncompressed_size: 3,
+            archive_size: 0,
+        };
+        std::fs::create_dir_all(temp_root.join("empty")).expect("temp dirs");
+        std::fs::write(temp_root.join("a.txt"), b"one").expect("temp file");
+        publish_temp_bundle(&temp_root, &target_root, &manifest).expect("publish");
+        assert_eq!(
+            std::fs::read(target_root.join("a.txt")).expect("read published"),
+            b"one"
+        );
+        assert!(target_root.join("empty").is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_output_resolves_existing_directory_without_overwriting() {
+        let dir = test_dir("single-dir");
+        let output = dir.to_string_lossy().to_string();
+        let resolved = resolve_single_output(Some(&output), BundleKind::Files, false, "one.txt")
+            .expect("file target");
+        assert_eq!(resolved, dir.join("one.txt"));
+        assert_eq!(
+            resolve_single_output(Some("-"), BundleKind::Files, false, "one.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_single_output(None, BundleKind::Text, false, "paste.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_single_output(None, BundleKind::Files, false, "one.txt"),
+            Some(PathBuf::from("one.txt"))
+        );
+        let target = dir.join("one.txt");
+        std::fs::write(&target, b"existing").expect("write existing");
+        let error = publish_temp_file(&dir.join("missing-temp"), &target)
+            .expect_err("existing target must refuse overwrite");
+        assert!(error.to_string().contains("Refusing to overwrite"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

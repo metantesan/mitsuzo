@@ -111,6 +111,14 @@ fn app() -> Element {
     let mut stats: Signal<Option<GetStatsResponse>> = use_signal(|| None);
     use_context_provider(|| stats);
 
+    // Set the document title with a direct DOM call. Dioxus's document::Title
+    // goes through `new Function()`, which the release CSP blocks.
+    use_hook(|| {
+        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+            document.set_title("Mitsuzo — Private encrypted sharing");
+        }
+    });
+
     use_future(move || async move {
         let result = do_xhr_get(&format!("{}/api/paste/stats", BASE_URL), vec![], |_, _| {}).await;
         if let Ok(response) = result
@@ -124,7 +132,6 @@ fn app() -> Element {
     });
 
     rsx! {
-        document::Title { "Mitsuzo — Private encrypted sharing" }
         document::Meta {
             name: "description",
             content: "Send secrets and files privately. Mitsuzo encrypts in your browser or CLI before upload, then expires or burns the share. Open source and self-hostable."
