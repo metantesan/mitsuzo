@@ -855,6 +855,27 @@ impl DataStore {
         request: &mitsuzo_types::CreatePasteV2Request,
         upload_token_hash: &[u8; 32],
     ) -> eyre::Result<String> {
+        self.create_encrypted_paste(request, upload_token_hash, false)
+            .await
+    }
+
+    /// Create a capsule-backed v3 paste. Storage stays identical to v2 except
+    /// for the protocol version marker.
+    pub async fn create_paste_capsule_v3(
+        &self,
+        request: &mitsuzo_types::CreatePasteV2Request,
+        upload_token_hash: &[u8; 32],
+    ) -> eyre::Result<String> {
+        self.create_encrypted_paste(request, upload_token_hash, true)
+            .await
+    }
+
+    async fn create_encrypted_paste(
+        &self,
+        request: &mitsuzo_types::CreatePasteV2Request,
+        upload_token_hash: &[u8; 32],
+        capsule: bool,
+    ) -> eyre::Result<String> {
         let expected_size = i64::try_from(request.ciphertext_size)
             .map_err(|_| eyre!("Ciphertext size does not fit in storage integer"))?;
         for _ in 0..100 {
@@ -863,7 +884,13 @@ impl DataStore {
                 rng.random_range(100_000u32..1_000_000).to_string()
             };
             if self
-                .try_init_paste_v2(&candidate, request, expected_size, upload_token_hash)
+                .try_init_paste_v2(
+                    &candidate,
+                    request,
+                    expected_size,
+                    upload_token_hash,
+                    capsule,
+                )
                 .await?
                 .is_some()
             {
@@ -879,6 +906,7 @@ impl DataStore {
         request: &mitsuzo_types::CreatePasteV2Request,
         expected_size: i64,
         upload_token_hash: &[u8; 32],
+        capsule: bool,
     ) -> eyre::Result<Option<String>> {
         use mitsuzo_types::CipherSuite;
         let expiration_timestamp = match request.ttl_seconds {
@@ -886,18 +914,30 @@ impl DataStore {
             _ => 0,
         };
         let uid = Uuid::now_v7().to_string();
-        let version = match (request.recipient.is_some(), request.cipher) {
-            (false, CipherSuite::ChaCha20Poly1305) => {
+        let version = match (capsule, request.recipient.is_some(), request.cipher) {
+            (false, false, CipherSuite::ChaCha20Poly1305) => {
                 paste::PasteVersion::V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle
             }
-            (false, CipherSuite::XChaCha20Poly1305) => {
+            (false, false, CipherSuite::XChaCha20Poly1305) => {
                 paste::PasteVersion::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
             }
-            (true, CipherSuite::ChaCha20Poly1305) => {
+            (false, true, CipherSuite::ChaCha20Poly1305) => {
                 paste::PasteVersion::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
             }
-            (true, CipherSuite::XChaCha20Poly1305) => {
+            (false, true, CipherSuite::XChaCha20Poly1305) => {
                 paste::PasteVersion::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+            }
+            (true, false, CipherSuite::ChaCha20Poly1305) => {
+                paste::PasteVersion::V3CapsuleArgon2idHkdfSha256ChaCha20Poly1305
+            }
+            (true, false, CipherSuite::XChaCha20Poly1305) => {
+                paste::PasteVersion::V3CapsuleArgon2idHkdfSha256XChaCha20Poly1305
+            }
+            (true, true, CipherSuite::ChaCha20Poly1305) => {
+                paste::PasteVersion::V3CapsuleXWingHkdfSha256ChaCha20Poly1305
+            }
+            (true, true, CipherSuite::XChaCha20Poly1305) => {
+                paste::PasteVersion::V3CapsuleXWingHkdfSha256XChaCha20Poly1305
             }
         };
         let txn = self

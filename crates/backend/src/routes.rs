@@ -109,7 +109,7 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     response
@@ -124,6 +124,9 @@ pub fn app_router(state: AppState) -> Router {
         .route("/", get(handlers::serve_index))
         .route("/robots.txt", get(handlers::robots_txt))
         .route("/install.sh", get(handlers::install_script))
+        .route("/sw.js", get(handlers::service_worker))
+        .route("/manifest.webmanifest", get(handlers::web_manifest))
+        .route("/icons/{*path}", get(handlers::serve_icon))
         .route("/assets/{*path}", get(handlers::serve_asset))
         .route("/healthz", get(handlers::healthz))
         .route("/readyz", get(handlers::readyz))

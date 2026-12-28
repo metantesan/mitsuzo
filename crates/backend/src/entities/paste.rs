@@ -31,6 +31,14 @@ pub enum PasteVersion {
     V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle,
     #[sea_orm(string_value = "v2-xwing-hkdf-sha256-xchacha20poly1305-encrypted-bundle")]
     V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle,
+    #[sea_orm(string_value = "v3-capsule-argon2id-hkdf-sha256-chacha20poly1305")]
+    V3CapsuleArgon2idHkdfSha256ChaCha20Poly1305,
+    #[sea_orm(string_value = "v3-capsule-argon2id-hkdf-sha256-xchacha20poly1305")]
+    V3CapsuleArgon2idHkdfSha256XChaCha20Poly1305,
+    #[sea_orm(string_value = "v3-capsule-xwing-hkdf-sha256-chacha20poly1305")]
+    V3CapsuleXWingHkdfSha256ChaCha20Poly1305,
+    #[sea_orm(string_value = "v3-capsule-xwing-hkdf-sha256-xchacha20poly1305")]
+    V3CapsuleXWingHkdfSha256XChaCha20Poly1305,
 }
 
 impl PasteVersion {
@@ -41,17 +49,35 @@ impl PasteVersion {
                 | Self::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
                 | Self::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
                 | Self::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+                | Self::V3CapsuleArgon2idHkdfSha256ChaCha20Poly1305
+                | Self::V3CapsuleArgon2idHkdfSha256XChaCha20Poly1305
+                | Self::V3CapsuleXWingHkdfSha256ChaCha20Poly1305
+                | Self::V3CapsuleXWingHkdfSha256XChaCha20Poly1305
+        )
+    }
+
+    pub fn is_capsule_paste(&self) -> bool {
+        matches!(
+            self,
+            Self::V3CapsuleArgon2idHkdfSha256ChaCha20Poly1305
+                | Self::V3CapsuleArgon2idHkdfSha256XChaCha20Poly1305
+                | Self::V3CapsuleXWingHkdfSha256ChaCha20Poly1305
+                | Self::V3CapsuleXWingHkdfSha256XChaCha20Poly1305
         )
     }
 
     pub fn cipher_suite(&self) -> Option<mitsuzo_types::CipherSuite> {
         match self {
             Self::V2Argon2idHkdfSha256ChaCha20Poly1305EncryptedBundle
-            | Self::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle => {
+            | Self::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
+            | Self::V3CapsuleArgon2idHkdfSha256ChaCha20Poly1305
+            | Self::V3CapsuleXWingHkdfSha256ChaCha20Poly1305 => {
                 Some(mitsuzo_types::CipherSuite::ChaCha20Poly1305)
             }
             Self::V2Argon2idHkdfSha256XChaCha20Poly1305EncryptedBundle
-            | Self::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle => {
+            | Self::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+            | Self::V3CapsuleArgon2idHkdfSha256XChaCha20Poly1305
+            | Self::V3CapsuleXWingHkdfSha256XChaCha20Poly1305 => {
                 Some(mitsuzo_types::CipherSuite::XChaCha20Poly1305)
             }
             _ => None,

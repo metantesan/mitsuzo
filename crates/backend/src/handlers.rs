@@ -16,11 +16,12 @@ use mitsuzo_core::{
 };
 use mitsuzo_types::{
     AccountProfileResponse, AccountRecord, AccountRegistrationChallenge, AccountRegistrationProof,
-    AccountXWingKeyRequest, AccountXWingKeyResponse, CHUNK_SIZE, ChallengeResponse,
-    ChangeNameRequest, ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader,
-    CreatePasteV2Request, ENCRYPTED_CREATE_FORMAT_MARKER, ENCRYPTED_METADATA_MAGIC, FailedAttempt,
-    GetPasteHeader, GetPasteV2Header, GetSaltResponse, GetStatsResponse, InboxResponse,
-    InitPasteResponse, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, PasteAuthMode, PasteRecipientInfo,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, CAPSULE_COMMITMENT_RECORD_LEN,
+    CAPSULE_CREATE_FORMAT_MARKER, CHUNK_SIZE, ChallengeResponse, ChangeNameRequest,
+    ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, CreatePasteV2Request,
+    ENCRYPTED_CREATE_FORMAT_MARKER, ENCRYPTED_METADATA_MAGIC, FailedAttempt, GetPasteHeader,
+    GetPasteV2Header, GetSaltResponse, GetStatsResponse, InboxResponse, InitPasteResponse,
+    PROTOCOL_VERSION_CAPSULE, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, PasteAuthMode, PasteRecipientInfo,
     RecipientAuthChallenge, RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
     v2_commitment_ciphertext_len,
 };
@@ -176,6 +177,43 @@ pub async fn serve_asset(
 }
 
 const DEFAULT_ROBOTS_TXT: &str = "User-agent: *\nDisallow: /api\nDisallow: /paste\nDisallow: /p\n";
+
+pub async fn service_worker(headers: HeaderMap) -> Result<Response, StatusCode> {
+    let asset = load_static("sw.js")?;
+    Ok(static_response(
+        &headers,
+        &asset,
+        "application/javascript; charset=utf-8",
+        "no-cache",
+    ))
+}
+
+pub async fn web_manifest(headers: HeaderMap) -> Result<Response, StatusCode> {
+    let asset = load_static("manifest.webmanifest")?;
+    Ok(static_response(
+        &headers,
+        &asset,
+        "application/manifest+json; charset=utf-8",
+        "no-cache",
+    ))
+}
+
+pub async fn serve_icon(
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let name = format!("icons/{name}");
+    let asset = load_static(&name)?;
+    let content_type = mime_guess::from_path(&name)
+        .first_or_octet_stream()
+        .to_string();
+    Ok(static_response(
+        &headers,
+        &asset,
+        &content_type,
+        "public, max-age=604800",
+    ))
+}
 
 pub async fn robots_txt(headers: HeaderMap) -> Result<Response, StatusCode> {
     match load_static("robots.txt") {
@@ -375,8 +413,11 @@ pub async fn init_paste(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
+    if body.starts_with(CAPSULE_CREATE_FORMAT_MARKER) {
+        return init_encrypted_paste(&state, &body, true).await;
+    }
     if body.starts_with(ENCRYPTED_CREATE_FORMAT_MARKER) {
-        return init_paste_v2(&state, &body).await;
+        return init_encrypted_paste(&state, &body, false).await;
     }
 
     let (mut header, xchacha_nonce, xwing_ciphertext, blake3_integrity) = if body
@@ -508,12 +549,21 @@ pub async fn init_paste(
     }))
 }
 
-async fn init_paste_v2(state: &AppState, body: &[u8]) -> Result<Vec<u8>, StatusCode> {
+async fn init_encrypted_paste(
+    state: &AppState,
+    body: &[u8],
+    capsule: bool,
+) -> Result<Vec<u8>, StatusCode> {
     if body.len() < 8 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let request: CreatePasteV2Request = decode(&body[8..]).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if request.protocol_version != PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+    let expected_version = if capsule {
+        PROTOCOL_VERSION_CAPSULE
+    } else {
+        PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+    };
+    if request.protocol_version != expected_version
         || request.cipher.nonce_len() != request.nonce.len()
         || (request.nonce.len() != 12 && request.nonce.len() != 24)
     {
@@ -522,7 +572,11 @@ async fn init_paste_v2(state: &AppState, body: &[u8]) -> Result<Vec<u8>, StatusC
     if request.total_chunks == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let commitment_len = v2_commitment_ciphertext_len(6) as u64;
+    let commitment_len = if capsule {
+        CAPSULE_COMMITMENT_RECORD_LEN as u64
+    } else {
+        v2_commitment_ciphertext_len(6) as u64
+    };
     let overhead = u64::from(request.total_chunks)
         .checked_mul(16)
         .and_then(|value| value.checked_add(commitment_len))
@@ -620,12 +674,17 @@ async fn init_paste_v2(state: &AppState, body: &[u8]) -> Result<Vec<u8>, StatusC
     let mut upload_token = [0u8; 32];
     getrandom::fill(&mut upload_token).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let upload_token_hash = sha256(&upload_token);
-    let id_str = state
-        .db
-        .create_paste_v2(&request, &upload_token_hash)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    info!(id = %id_str, protocol = 2, "encrypted bundle paste initialized");
+    let id_str = if capsule {
+        state
+            .db
+            .create_paste_capsule_v3(&request, &upload_token_hash)
+            .await
+    } else {
+        state.db.create_paste_v2(&request, &upload_token_hash).await
+    }
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let protocol = if capsule { 3 } else { 2 };
+    info!(id = %id_str, protocol, "encrypted bundle paste initialized");
     Ok(encode(&InitPasteResponse {
         id: id_str,
         upload_token,
@@ -1204,8 +1263,13 @@ pub(crate) async fn get_paste_data(
             .encrypted_metadata
             .clone()
             .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        let capsule = paste.version.is_capsule_paste();
         let frame_header = GetPasteV2Header {
-            protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+            protocol_version: if capsule {
+                PROTOCOL_VERSION_CAPSULE
+            } else {
+                PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+            },
             id: paste.id.clone(),
             cipher,
             nonce,
@@ -1220,7 +1284,11 @@ pub(crate) async fn get_paste_data(
             xwing_ciphertext,
             encrypted_metadata,
         };
-        frame_header.encode_v2_frame()
+        if capsule {
+            frame_header.encode_capsule_frame()
+        } else {
+            frame_header.encode_v2_frame()
+        }
     } else {
         let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
             Some(

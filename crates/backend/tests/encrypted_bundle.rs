@@ -215,7 +215,9 @@ async fn v2_encrypted_metadata_paste_round_trips_and_hides_file_metadata() {
                 mitsuzo_core::decrypt_metadata(&CEK, &header.encrypted_metadata).expect("test");
             assert_eq!(opened, b"opaque encrypted manifest");
         }
-        VersionedPasteFrame::Legacy { .. } => panic!("expected v2 frame"),
+        VersionedPasteFrame::Legacy { .. } | VersionedPasteFrame::Capsule { .. } => {
+            panic!("expected v2 frame")
+        }
     }
 
     // Legacy password endpoint cannot serve encrypted-metadata pastes.
@@ -291,4 +293,98 @@ fn v2_create_request_has_no_plaintext_metadata_fields() {
             .windows(12)
             .any(|window| window == b"secret.txt\0\0")
     );
+}
+
+#[tokio::test]
+async fn capsule_v3_paste_round_trips_and_uses_capsule_frame() {
+    use mitsuzo_types::{
+        CAPSULE_COMMITMENT_RECORD_LEN, CAPSULE_CREATE_FORMAT_MARKER, PROTOCOL_VERSION_CAPSULE,
+        encode_capsule_create,
+    };
+    let (state, db, dir) = test_state().await;
+    let router = api_router(state);
+    let peer = "203.0.113.92";
+    let archive_len = 100u64;
+    let ciphertext_size = archive_len + 16 + CAPSULE_COMMITMENT_RECORD_LEN as u64;
+    let mut request_body = v2_request(ciphertext_size);
+    request_body.protocol_version = PROTOCOL_VERSION_CAPSULE;
+    let mut encoded = encode_capsule_create(&request_body);
+    assert_eq!(&encoded[..8], CAPSULE_CREATE_FORMAT_MARKER);
+    // Ensure a mismatched marker/protocol pair is rejected.
+    let mut wrong_protocol = encoded.clone();
+    wrong_protocol[..8].copy_from_slice(mitsuzo_types::ENCRYPTED_CREATE_FORMAT_MARKER);
+    let rejected = router
+        .clone()
+        .oneshot(request(Method::POST, "/paste", peer, &[], wrong_protocol))
+        .await
+        .expect("mismatch request");
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    encoded.truncate(encoded.len());
+    let init = router
+        .clone()
+        .oneshot(request(Method::POST, "/paste", peer, &[], encoded))
+        .await
+        .expect("init");
+    assert_eq!(init.status(), StatusCode::OK);
+    let init: InitPasteResponse = bitcode::decode(&body_bytes(init).await).expect("init decode");
+    let id = init.id;
+    let token = STANDARD.encode(init.upload_token);
+    let meta = db.get_meta(&id).await.expect("meta");
+    assert_eq!(meta.ciphertext_size, Some(ciphertext_size));
+    assert_eq!(
+        meta.encrypted_metadata,
+        Some(request_body.encrypted_metadata.clone())
+    );
+    let ciphertext: Vec<u8> = (0..ciphertext_size).map(|i| (i % 251) as u8).collect();
+    let upload = router
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            &format!("/paste/{id}/chunk/0"),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            ciphertext.clone(),
+        ))
+        .await
+        .expect("upload");
+    assert_eq!(upload.status(), StatusCode::OK);
+    let complete = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("/paste/{id}/complete"),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            vec![],
+        ))
+        .await
+        .expect("complete");
+    assert_eq!(complete.status(), StatusCode::OK);
+    let auth = STANDARD.encode(PASSWORD_HASH);
+    let data = router
+        .oneshot(request(
+            Method::GET,
+            &format!("/paste/{id}/data"),
+            peer,
+            &[("X-Password-Hash", auth.as_str())],
+            vec![],
+        ))
+        .await
+        .expect("data");
+    assert_eq!(data.status(), StatusCode::OK);
+    let body = body_bytes(data).await;
+    match split_versioned_paste_frame(&body).expect("v3 frame") {
+        VersionedPasteFrame::Capsule {
+            header,
+            ciphertext: body_ct,
+        } => {
+            assert_eq!(header.protocol_version, PROTOCOL_VERSION_CAPSULE);
+            assert_eq!(header.id, id);
+            assert_eq!(header.ciphertext_size, ciphertext_size);
+            assert_eq!(header.encrypted_metadata, request_body.encrypted_metadata);
+            assert_eq!(body_ct, ciphertext.as_slice());
+        }
+        _ => panic!("expected capsule frame"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
