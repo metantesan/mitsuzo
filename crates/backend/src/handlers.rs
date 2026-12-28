@@ -17,7 +17,7 @@ use mitsuzo_types::{
     PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
     RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     KeyEncapsulation, XWING_PUBLIC_KEY_SIZE, XWingKeyEncapsulation, generate_x25519_keypair,
     get_plaintext_size, kid_from_xwing_pubkey, seal_challenge, sha256_digest,
 };
@@ -434,7 +434,7 @@ pub async fn init_paste(
             return Err(StatusCode::BAD_REQUEST);
         };
         if let Some(ciphertext) = xwing_ciphertext.as_ref() {
-            if ciphertext.len() != mitsuzo_utils::XWING_CIPHERTEXT_SIZE {
+            if ciphertext.len() != mitsuzo_core::XWING_CIPHERTEXT_SIZE {
                 return Err(StatusCode::BAD_REQUEST);
             }
             let account = state

@@ -242,7 +242,7 @@ crates/backend    Axum HTTP server, rate limiting, storage, and API
 crates/frontend   Dioxus WebAssembly client
 crates/cli        Rust command-line client
 crates/types      Shared request and response types
-crates/utils      Cryptographic and key-management primitives
+crates/core       Cryptographic, key-management, framing, and metadata encryption primitives
 crates/migration  Database migrations
 ```
 

@@ -14,7 +14,7 @@ use mitsuzo_types::{
     AccountXWingKeyRequest, AccountXWingKeyResponse, CHUNK_SIZE, ChallengeResponse, DataType,
     GetSaltResponse, UPLOAD_CHUNK_SIZE, split_paste_frame_with_nonce,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     ContentCipherKind, decapsulate_xwing_account, derive_xwing_account_public_key, kid_from_pubkey,
     kid_from_xwing_pubkey, open_challenge, pubkey_from_scalar,
 };
@@ -66,7 +66,7 @@ async fn insert_legacy_paste(
         "INSERT INTO pastes (id, try_count, expiration_timestamp, data_type, total_chunks, \
          received_chunks, allow_download, burn_after_read, burn_receipt_hash, burned, upload_token_hash)          VALUES (?, 5, 0, ?, ?, 1, 1, 0, zeroblob(32), 0, ?)",
         [id.into(), bitcode::encode(&DataType::File).into(), encrypted_chunks.into(),
-            mitsuzo_utils::sha256_digest(&UPLOAD_TOKEN).to_vec().into()],
+            mitsuzo_core::sha256_digest(&UPLOAD_TOKEN).to_vec().into()],
     )).await.expect("legacy fixture");
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,

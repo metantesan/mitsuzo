@@ -11,7 +11,7 @@ use mitsuzo_types::{
     AccountXWingKeyRequest, AccountXWingKeyResponse, ChallengeResponse, ChangeNameRequest,
     DataType, InboxResponse, PasteInboxListing, RegisterAccountRequest,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     decapsulate_xwing_account, derive_account_scalar, derive_xwing_account_public_key,
     kid_from_pubkey, kid_from_xwing_pubkey, lock_account_key, open_challenge, pubkey_from_scalar,
     unlock_account_key,

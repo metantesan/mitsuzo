@@ -4,7 +4,7 @@ members = [
     "crates/cli",
     "crates/frontend",
     "crates/types",
-    "crates/utils",
+    "crates/core",
     "crates/migration",
 ]
 resolver = "2"
@@ -18,7 +18,7 @@ repository = "https://github.com/metantesan/mitsuzo"
 
 [workspace.dependencies]
 mitsuzo-types = { path = "crates/types" }
-mitsuzo-utils = { path = "crates/utils" }
+mitsuzo-core = { path = "crates/core" }
 
 base64 = "0.23"
 bitcode = { version = "0.6.7", features = ["serde"] }

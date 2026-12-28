@@ -5,7 +5,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mitsuzo_utils::sha256_digest;
+use mitsuzo_core::sha256_digest;
 use tokio::sync::Mutex;
 
 const GRANT_TTL: Duration = Duration::from_secs(300);

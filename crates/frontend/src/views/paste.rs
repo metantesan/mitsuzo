@@ -14,7 +14,7 @@ use mitsuzo_types::{
     GetPasteHeader, GetSaltResponse, KeyEnvelope, PasteAuthMode, RecipientAuthChallenge,
     blake3_metadata_binding, split_paste_frame_with_nonce,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, compute_burn_receipt,
     compute_password_hash, derive_keys, encrypt_setup, get_chunk_bounds, get_plaintext_size,
     kid_from_pubkey, open_content_key_for_legacy_xwing, open_content_key_for_recipient,

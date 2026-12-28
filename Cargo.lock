@@ -441,9 +441,9 @@ dependencies = [
  "getrandom 0.4.4",
  "include_dir",
  "mime_guess",
+ "mitsuzo-core",
  "mitsuzo-migration",
  "mitsuzo-types",
- "mitsuzo-utils",
  "rand 0.10.5",
  "sea-orm",
  "sea-orm-migration",
@@ -780,8 +780,8 @@ dependencies = [
  "eyre",
  "getrandom 0.4.4",
  "indicatif",
+ "mitsuzo-core",
  "mitsuzo-types",
- "mitsuzo-utils",
  "reqwest 0.13.5",
  "rpassword",
  "serde",
@@ -3180,6 +3180,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mitsuzo-core"
+version = "0.15.11"
+dependencies = [
+ "getrandom 0.4.4",
+ "mitsuzo-types",
+ "orion",
+ "zeroize",
+]
+
+[[package]]
 name = "mitsuzo-frontend"
 version = "0.15.11"
 dependencies = [
@@ -3193,8 +3203,8 @@ dependencies = [
  "gloo-file",
  "js-sys",
  "log",
+ "mitsuzo-core",
  "mitsuzo-types",
- "mitsuzo-utils",
  "qrcode",
  "serde",
  "serde_json",
@@ -3223,16 +3233,6 @@ version = "0.15.11"
 dependencies = [
  "bitcode",
  "serde",
-]
-
-[[package]]
-name = "mitsuzo-utils"
-version = "0.15.11"
-dependencies = [
- "getrandom 0.4.4",
- "mitsuzo-types",
- "orion",
- "zeroize",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 use crate::utils::sleep_ms;
 use dioxus::prelude::*;
-use mitsuzo_utils::ContentCipherKind;
+use mitsuzo_core::ContentCipherKind;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;

@@ -17,7 +17,7 @@ use mitsuzo_types::{
     ChangePasswordRequest, CreatePasteHeader, DataType, FailedAttempt, InitPasteResponse,
     KeyEnvelope, RegisterAccountRequest, split_paste_frame_with_nonce,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     decapsulate_xwing_account, derive_xwing_account_public_key, generate_x25519_keypair,
     kid_from_xwing_pubkey, open_challenge, pubkey_from_scalar,
 };

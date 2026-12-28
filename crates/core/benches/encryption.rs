@@ -3,7 +3,7 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("encryption benchmarks are for native x86_64 targets only");
 
-use mitsuzo_utils::{
+use mitsuzo_core::{
     Argon2idHkdfSha256, ContentCipherKind, KeyAgreement, PasswordKeyDerivation, X25519,
     compute_burn_receipt, compute_password_hash, derive_account_scalar, derive_recipient_cek_key,
     ecdh_shared_secret, encrypt_setup, open_content_key_for_recipient, pubkey_from_scalar,

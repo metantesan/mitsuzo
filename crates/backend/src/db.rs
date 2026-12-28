@@ -543,7 +543,7 @@ impl DataStore {
             // A legacy ID already identifies its X25519 public key. An X-Wing
             // ID never established possession of both keys in the old schema.
             let is_legacy = arr32(&model.pubkey)
-                .is_some_and(|key| model.kid == mitsuzo_utils::kid_from_pubkey(&key));
+                .is_some_and(|key| model.kid == mitsuzo_core::kid_from_pubkey(&key));
             account::Entity::update_many()
                 .col_expr(
                     account::Column::Verified,
@@ -1480,7 +1480,7 @@ impl DataStore {
                 .map_err(|_| OpenContentError::Storage)?
                 .ok_or(OpenContentError::NotFound)?;
             let current = credential.password_hash.ok_or(OpenContentError::NotFound)?;
-            if !constant_time_eq(&binding, &mitsuzo_utils::sha256_digest(&current)) {
+            if !constant_time_eq(&binding, &mitsuzo_core::sha256_digest(&current)) {
                 return Err(OpenContentError::Unauthorized);
             }
             match (credential.wrap_nonce, credential.wrapped_key) {

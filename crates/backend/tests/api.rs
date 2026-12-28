@@ -257,7 +257,7 @@ async fn cancelled_upload_requires_token_and_deletes_partial_paste() {
 #[tokio::test]
 async fn xchacha_password_paste_round_trip() {
     use mitsuzo_types::{encode_xchacha_create, split_paste_frame_with_nonce};
-    use mitsuzo_utils::{decrypt_xchacha_chunk_into, encrypt_setup, encrypt_xchacha_chunk_into};
+    use mitsuzo_core::{decrypt_xchacha_chunk_into, encrypt_setup, encrypt_xchacha_chunk_into};
     let (state, dir) = test_state(false).await;
     let router = api_router(state);
     let peer = "203.0.113.42";
@@ -339,7 +339,7 @@ async fn blake3_integrity_requires_and_validates_eof_commitment() {
         Blake3CreatePasteRequest, blake3_metadata_binding, encode_blake3_create,
         split_paste_frame_with_nonce,
     };
-    use mitsuzo_utils::{
+    use mitsuzo_core::{
         Blake3CommitmentContext, ContentCipherKind, encrypt_blake3_commitment,
         encrypt_xchacha_chunk_into, verify_blake3_commitment,
     };
@@ -350,7 +350,7 @@ async fn blake3_integrity_requires_and_validates_eof_commitment() {
     let key = [52; 32];
     let nonce = [53; 24];
     let plaintext = b"integrity-v2 payload";
-    let setup = mitsuzo_utils::encrypt_setup("integrity password", &key).unwrap();
+    let setup = mitsuzo_core::encrypt_setup("integrity password", &key).unwrap();
     let mut header = password_header();
     header.salt = Some(setup.salt);
     header.password_hash = Some(setup.password_hash);
@@ -396,7 +396,7 @@ async fn blake3_integrity_requires_and_validates_eof_commitment() {
             plaintext_len: plaintext.len() as u64,
             metadata: &metadata,
         },
-        &mitsuzo_utils::blake3_digest(plaintext).unwrap(),
+        &mitsuzo_core::blake3_digest(plaintext).unwrap(),
         &mut ciphertext,
     )
     .unwrap();
@@ -466,7 +466,7 @@ async fn blake3_integrity_requires_and_validates_eof_commitment() {
     )
     .unwrap();
     let mut recovered = Vec::new();
-    mitsuzo_utils::decrypt_xchacha_chunk_into(
+    mitsuzo_core::decrypt_xchacha_chunk_into(
         &encrypted[..commitment_offset],
         &key,
         &nonce,
@@ -592,7 +592,7 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         PasteAuthMode, RecipientEnvelope, RegisterAccountRequest, XWingCreatePasteRequest,
         encode_xwing_create, split_paste_frame_with_nonce,
     };
-    use mitsuzo_utils::{
+    use mitsuzo_core::{
         XWING_CIPHERTEXT_SIZE, decapsulate_xwing_account, decrypt_chunk_into,
         decrypt_xchacha_chunk_into, derive_xwing_account_public_key, encrypt_chunk_into,
         encrypt_xchacha_chunk_into, generate_x25519_keypair, open_challenge,
@@ -605,7 +605,7 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
     let peer = "203.0.113.44";
     let (recipient_secret, recipient_pub) = generate_x25519_keypair().unwrap();
     let xwing_public_key = derive_xwing_account_public_key(&recipient_secret).unwrap();
-    let kid = mitsuzo_utils::kid_from_xwing_pubkey(&xwing_public_key);
+    let kid = mitsuzo_core::kid_from_xwing_pubkey(&xwing_public_key);
     let kid_hex: String = kid.iter().map(|b| format!("{b:02x}")).collect();
 
     let registration = RegisterAccountRequest {

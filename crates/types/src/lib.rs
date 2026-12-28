@@ -421,7 +421,7 @@ pub struct PasteListing {
 
 /// Password-encrypted portable account key blob. The X25519 scalar is
 /// ChaCha20-Poly1305-wrapped with the key-encryption key derived from the
-/// account password via Argon2id (`mitsuzo_utils::derive_keys`). Identical
+/// account password via Argon2id (`mitsuzo_core::derive_keys`). Identical
 /// format in the browser (`localStorage`) and the CLI
 /// (`~/.config/mitsuzo/account.enc`) so one account works in both clients.
 #[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]

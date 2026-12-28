@@ -23,7 +23,7 @@ web-sys.workspace = true
 getrandom.workspace = true
 gloo-file.workspace = true
 futures.workspace = true
-mitsuzo-utils = { workspace = true }
+mitsuzo-core = { workspace = true }
 wasm-bindgen-futures.workspace = true
 dioxus-i18n.workspace = true
 unic-langid.workspace = true

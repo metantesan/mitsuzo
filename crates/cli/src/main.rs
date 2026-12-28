@@ -11,7 +11,7 @@ use mitsuzo_types::{
     RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding, encode_blake3_create,
     split_paste_frame_with_nonce,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
     compute_burn_receipt, compute_password_hash, decapsulate_xwing_account, derive_account_scalar,
     derive_keys, derive_xwing_account_public_key, encrypt_blake3_commitment, encrypt_setup,
@@ -1428,7 +1428,7 @@ async fn main() -> eyre::Result<()> {
                 header.allow_download,
                 header.burn_after_read,
             );
-            let plaintext_hash = mitsuzo_utils::blake3_digest(&content)
+            let plaintext_hash = mitsuzo_core::blake3_digest(&content)
                 .map_err(|e| eyre::eyre!("Failed to hash paste content: {e}"))?;
             let cipher_kind = if xnonce.is_some() {
                 ContentCipherKind::XChaCha20Poly1305

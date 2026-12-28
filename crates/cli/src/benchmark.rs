@@ -1,6 +1,6 @@
 use colored::Colorize;
 use eyre::{Result, eyre};
-use mitsuzo_utils::ContentCipherKind;
+use mitsuzo_core::ContentCipherKind;
 use std::hint::black_box;
 use std::ops::Range;
 use std::time::Instant;

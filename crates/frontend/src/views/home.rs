@@ -18,7 +18,7 @@ use mitsuzo_types::{
     ChunkInfoResponse, CreatePasteHeader, DataType, GetStatsResponse, InitPasteResponse,
     KeyEnvelope, MAX_PASTE_SIZE, RecipientEnvelope, UPLOAD_CHUNK_SIZE, encode_blake3_create,
 };
-use mitsuzo_utils::{
+use mitsuzo_core::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
     compute_burn_receipt, encrypt_blake3_commitment, encrypt_setup, generate_content_key,
     get_ciphertext_size, seal_content_key_for_xwing,
