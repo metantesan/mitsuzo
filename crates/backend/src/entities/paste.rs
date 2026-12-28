@@ -25,11 +25,26 @@ pub enum PasteVersion {
     XWingHkdfSha256XChaCha20Poly1305Blake3,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::None)")]
+pub enum PasteState {
+    #[sea_orm(string_value = "uploading")]
+    Uploading,
+    #[sea_orm(string_value = "finalized")]
+    Finalized,
+    /// Legacy storage had no durable completion signal at a full transport-chunk boundary.
+    #[sea_orm(string_value = "legacy-ready")]
+    LegacyReady,
+    #[sea_orm(string_value = "deleting")]
+    Deleting,
+}
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "pastes")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
+    pub uid: String,
     pub version: PasteVersion,
     pub try_count: i32,
     pub expiration_timestamp: i64,
@@ -46,6 +61,9 @@ pub struct Model {
     pub burned: bool,
     /// SHA-256 of the per-paste upload token. `None` for legacy rows.
     pub upload_token_hash: Option<Vec<u8>>,
+    pub state: PasteState,
+    pub storage_reconciled: bool,
+    pub content_nonce: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

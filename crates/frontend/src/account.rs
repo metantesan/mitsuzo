@@ -1,19 +1,20 @@
 use crate::BASE_URL;
 use crate::Route;
 use crate::components::PopupContext;
-use crate::utils::{do_xhr_get, do_xhr_post};
+use crate::utils::{XhrResponse, do_xhr_get, do_xhr_post};
 use base64::{Engine as _, engine::general_purpose};
 use bip39::Mnemonic;
 use dioxus::prelude::*;
 use dioxus_i18n::t;
 use mitsuzo_types::{
-    AccountKeyBlob, AccountProfileResponse, AccountXWingKeyRequest, AccountXWingKeyResponse,
-    ChallengeResponse, ChangeNameRequest, DataType, InboxResponse, PasteInboxListing,
-    RegisterAccountRequest,
+    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, ChallengeResponse, ChangeNameRequest,
+    DataType, InboxResponse, PasteInboxListing, RegisterAccountRequest,
 };
 use mitsuzo_utils::{
-    derive_account_scalar, derive_xwing_account_public_key, kid_from_pubkey, kid_from_xwing_pubkey,
-    lock_account_key, open_challenge, pubkey_from_scalar, unlock_account_key,
+    decapsulate_xwing_account, derive_account_scalar, derive_xwing_account_public_key,
+    kid_from_pubkey, kid_from_xwing_pubkey, lock_account_key, open_challenge, pubkey_from_scalar,
+    unlock_account_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -236,7 +237,11 @@ pub async fn register_on_server(
         let body = response.body.ok_or_else(|| "Empty response".to_string())?;
         let profile = bitcode::decode::<AccountProfileResponse>(&body)
             .map_err(|e| format!("Bad response: {}", e))?;
-        register_xwing_key_on_server(session).await?;
+        if response.status == 202 {
+            register_xwing_key_on_server(session).await?;
+        } else {
+            confirm_xwing_key_on_server(session, &request.xwing_pubkey).await?;
+        }
         Ok(profile)
     } else if response.status == 409 {
         Err(t!("account-error-already-exists").to_string())
@@ -252,7 +257,7 @@ pub async fn register_on_server(
 async fn register_xwing_key_on_server(session: &AccountSession) -> Result<(), String> {
     let kid = hex(&session.kid);
     let challenge_resp = do_xhr_get(
-        &format!("{}/api/account/{}/challenge", BASE_URL, kid),
+        &format!("{}/api/account/{}/registration", BASE_URL, kid),
         vec![],
         |_, _| {},
     )
@@ -260,33 +265,67 @@ async fn register_xwing_key_on_server(session: &AccountSession) -> Result<(), St
     if !(200..300).contains(&challenge_resp.status) {
         return Err("Failed to get account challenge for X-Wing key registration".into());
     }
-    let challenge: ChallengeResponse =
-        challenge_resp
-            .body
-            .and_then(|b| bitcode::decode(&b).ok())
-            .ok_or_else(|| "Invalid account challenge response".to_string())?;
-    let challenge_response = solve_account_challenge(&session.scalar, &challenge)?;
+    let challenge: AccountRegistrationChallenge = challenge_resp
+        .body
+        .and_then(|b| bitcode::decode(&b).ok())
+        .ok_or_else(|| "Invalid account challenge response".to_string())?;
+    let challenge_response = solve_account_challenge(&session.scalar, &challenge.challenge)?;
+    let xwing_response = decapsulate_xwing_account(&session.scalar, &challenge.xwing_ciphertext)?;
     let public_key = derive_xwing_account_public_key(&session.scalar)?;
-    let request = AccountXWingKeyRequest {
+    let request = AccountRegistrationProof {
         public_key,
         challenge_response,
+        xwing_response,
     };
     let result = do_xhr_post(
-        &format!("{}/api/account/{}/xwing", BASE_URL, kid),
+        &format!("{}/api/account/{}/registration", BASE_URL, kid),
         bitcode::encode(&request),
         |_, _| {},
     )
     .await?;
+    check_xwing_confirmation(result, &request.public_key)
+}
+
+async fn confirm_xwing_key_on_server(
+    session: &AccountSession,
+    public_key: &[u8],
+) -> Result<(), String> {
+    let url = format!("{}/api/account/{}", BASE_URL, hex(&session.kid));
+    let response = do_xhr_get(&format!("{url}/challenge"), vec![], |_, _| {}).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(t!("account-challenge-failed").to_string());
+    }
+    let challenge: ChallengeResponse = response
+        .body
+        .and_then(|body| bitcode::decode(&body).ok())
+        .ok_or_else(|| t!("account-challenge-failed").to_string())?;
+    let request = AccountXWingKeyRequest {
+        public_key: public_key.to_vec(),
+        challenge_response: solve_account_challenge(&session.scalar, &challenge)?,
+    };
+    let result = do_xhr_post(
+        &format!("{url}/xwing"),
+        bitcode::encode(&request),
+        |_, _| {},
+    )
+    .await?;
+    check_xwing_confirmation(result, public_key)
+}
+
+fn check_xwing_confirmation(result: XhrResponse, public_key: &[u8]) -> Result<(), String> {
     if !(200..300).contains(&result.status) {
         return Err(format!(
             "Failed to register X-Wing key (HTTP {})",
             result.status
         ));
     }
-    let _: AccountXWingKeyResponse = result
+    let confirmation: AccountXWingKeyResponse = result
         .body
         .and_then(|b| bitcode::decode(&b).ok())
         .ok_or_else(|| "Invalid X-Wing key response".to_string())?;
+    if confirmation.public_key.as_slice() != public_key {
+        return Err("The server confirmed a different X-Wing public key".into());
+    }
     Ok(())
 }
 
@@ -372,12 +411,12 @@ pub async fn change_account_name_remote(
 pub async fn fetch_inbox(session: &AccountSession) -> Result<Vec<PasteInboxListing>, String> {
     let kid_hex = hex(&session.kid);
 
-    let challenge_resp = do_xhr_get(
-        &format!("{}/api/account/{}/challenge", BASE_URL, kid_hex),
-        vec![],
-        |_, _| {},
-    )
-    .await?;
+    let challenge_url = format!("{}/api/account/{}/challenge", BASE_URL, kid_hex);
+    let mut challenge_resp = do_xhr_get(&challenge_url, vec![], |_, _| {}).await?;
+    if challenge_resp.status == 404 && session.kid != kid_from_pubkey(&session.pubkey) {
+        register_xwing_key_on_server(session).await?;
+        challenge_resp = do_xhr_get(&challenge_url, vec![], |_, _| {}).await?;
+    }
     if !(200..300).contains(&challenge_resp.status) {
         return Err(t!("account-challenge-failed").to_string());
     }

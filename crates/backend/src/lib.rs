@@ -1,6 +1,7 @@
 pub mod challenge;
 pub mod client;
 pub mod db;
+mod download;
 pub mod entities;
 pub mod handlers;
 pub mod rate_limit;
@@ -77,6 +78,7 @@ pub struct AppState {
     pub db: DataStore,
     pub limiter: RateLimiter,
     pub challenges: ChallengeStore,
+    pub(crate) downloads: download::DownloadGrants,
     pub config: RuntimeConfig,
 }
 
@@ -86,6 +88,7 @@ impl AppState {
             db,
             limiter,
             challenges: ChallengeStore::new(),
+            downloads: download::DownloadGrants::default(),
             config,
         }
     }

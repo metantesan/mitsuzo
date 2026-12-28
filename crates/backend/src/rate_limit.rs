@@ -31,40 +31,83 @@ impl RateLimiter {
     }
 
     pub async fn check(&self, key: &str, max_requests: usize, window_secs: u64) -> bool {
+        self.check_many(&[(key, max_requests, window_secs)]).await
+    }
+
+    pub(crate) async fn allows_many(&self, checks: &[(&str, usize, u64)]) -> bool {
+        let map = self.inner.lock().await;
+        Self::within_budget(&map, checks, Instant::now())
+    }
+
+    /// Atomically check and reserve one request against every `(key, max,
+    /// window)` budget. If any budget is exhausted, no key is charged, so a
+    /// failure on the second key cannot leak or consume the first key's quota.
+    pub async fn check_many(&self, checks: &[(&str, usize, u64)]) -> bool {
+        if checks.is_empty() {
+            return true;
+        }
         let mut map = self.inner.lock().await;
         let now = Instant::now();
-        let window = std::time::Duration::from_secs(window_secs);
 
-        if !map.contains_key(key) && map.len() >= self.max_keys {
-            self.evict_one(&mut map, now, window);
-        }
-
-        let entries = map.entry(key.to_string()).or_default();
-        entries.retain(|t| now.duration_since(*t) < window);
-        if entries.len() >= max_requests {
+        if !Self::within_budget(&map, checks, now) {
             return false;
         }
-        entries.push(now);
+
+        let mut missing_keys = 0usize;
+        let mut seen_new = std::collections::HashSet::new();
+        for (key, _, _) in checks {
+            if !map.contains_key(*key) && seen_new.insert(*key) {
+                missing_keys += 1;
+            }
+        }
+        if missing_keys > 0 && map.len().saturating_add(missing_keys) > self.max_keys {
+            self.make_room(&mut map, now, missing_keys);
+            while map.len().saturating_add(missing_keys) > self.max_keys {
+                if map.is_empty() {
+                    return false;
+                }
+                self.evict_oldest(&mut map);
+            }
+        } else if missing_keys > 0 {
+            map.reserve(missing_keys);
+        }
+
+        for (key, _, window_secs) in checks {
+            let window = std::time::Duration::from_secs(*window_secs);
+            let entries = map.entry((*key).to_string()).or_default();
+            entries.retain(|t| now.duration_since(*t) < window);
+            entries.push(now);
+        }
         true
     }
 
-    /// Make room for one new key: drop entries whose timestamps have all aged
-    /// out of `window`, and if the map is still full, evict the key that was
-    /// seen least recently. This caps memory at the cost of resetting one
-    /// identity's window under sustained key pressure.
-    fn evict_one(
-        &self,
-        map: &mut HashMap<String, Vec<Instant>>,
+    fn within_budget(
+        map: &HashMap<String, Vec<Instant>>,
+        checks: &[(&str, usize, u64)],
         now: Instant,
-        window: std::time::Duration,
-    ) {
+    ) -> bool {
+        checks.iter().all(|(key, max_requests, window_secs)| {
+            let window = std::time::Duration::from_secs(*window_secs);
+            let count = map.get(*key).map_or(0, |entries| {
+                entries
+                    .iter()
+                    .filter(|t| now.duration_since(**t) < window)
+                    .count()
+            });
+            count < *max_requests
+        })
+    }
+
+    fn make_room(&self, map: &mut HashMap<String, Vec<Instant>>, now: Instant, needed: usize) {
+        let max_window = std::time::Duration::from_secs(300);
         map.retain(|_, entries| {
-            entries.retain(|t| now.duration_since(*t) < window);
+            entries.retain(|t| now.duration_since(*t) < max_window);
             !entries.is_empty()
         });
-        if map.len() < self.max_keys {
-            return;
-        }
+        let _ = needed;
+    }
+
+    fn evict_oldest(&self, map: &mut HashMap<String, Vec<Instant>>) {
         if let Some(oldest) = map
             .iter()
             .min_by_key(|(_, entries)| entries.last().copied())
@@ -119,5 +162,14 @@ mod tests {
         }
         // The map never grows past the configured ceiling.
         assert!(limiter.key_count().await <= 8);
+    }
+
+    #[tokio::test]
+    async fn check_many_does_not_partially_charge_on_failure() {
+        let limiter = RateLimiter::new();
+        assert!(limiter.check("ip", 1, 60).await);
+        assert!(!limiter.check_many(&[("ip", 1, 60), ("paste", 1, 60)]).await);
+        // The paste budget must remain untouched after the combined check fails.
+        assert!(limiter.check("paste", 1, 60).await);
     }
 }

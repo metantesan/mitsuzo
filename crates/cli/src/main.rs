@@ -3,27 +3,28 @@ use bip39::Mnemonic;
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use mitsuzo_types::{
-    AccountKeyBlob, AccountProfileResponse, AccountXWingKeyRequest, AccountXWingKeyResponse,
-    BLAKE3_COMMITMENT_CIPHERTEXT_LEN, Blake3CreatePasteRequest, CHUNK_SIZE, ChallengeResponse,
-    ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, DataType, GetSaltResponse,
-    InitPasteResponse, KeyEnvelope, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge,
-    RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding,
-    encode_blake3_create, split_paste_frame_with_nonce,
+    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN,
+    Blake3CreatePasteRequest, CHUNK_SIZE, ChallengeResponse, ChangePasswordRequest,
+    ChunkInfoResponse, CreatePasteHeader, DataType, GetSaltResponse, InitPasteResponse,
+    KeyEnvelope, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
+    RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding, encode_blake3_create,
+    split_paste_frame_with_nonce,
 };
 use mitsuzo_utils::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
-    compute_burn_receipt, compute_password_hash, derive_account_scalar, derive_keys,
-    derive_xwing_account_public_key, encrypt_blake3_commitment, encrypt_setup,
+    compute_burn_receipt, compute_password_hash, decapsulate_xwing_account, derive_account_scalar,
+    derive_keys, derive_xwing_account_public_key, encrypt_blake3_commitment, encrypt_setup,
     generate_content_key, get_chunk_bounds, get_ciphertext_size, kid_from_pubkey,
     kid_from_xwing_pubkey, lock_account_key, open_challenge, open_content_key_for_legacy_xwing,
     open_content_key_for_recipient, open_content_key_for_xwing_account, pubkey_from_scalar,
     seal_content_key_for_xwing, unlock_account_key, unwrap_content_key, verify_blake3_commitment,
 };
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -399,8 +400,17 @@ async fn register_account(
         .send()
         .await?;
     if resp.status().is_success() {
+        let needs_registration_proof = resp.status() == StatusCode::ACCEPTED;
         let profile: AccountProfileResponse = bitcode::decode(&resp.bytes().await?)?;
-        register_xwing_key(client, base_url, &scalar, &kid).await?;
+        if needs_registration_proof {
+            if !verify_xwing_registration(client, base_url, &scalar, &kid).await? {
+                eyre::bail!(
+                    "The server accepted the pending account but did not issue a registration challenge"
+                );
+            }
+        } else {
+            confirm_xwing_key(client, base_url, &scalar, &kid, &request.xwing_pubkey).await?;
+        }
         print_profile("Registered account:", &profile);
     } else if resp.status() == reqwest::StatusCode::CONFLICT {
         eprintln!(
@@ -417,21 +427,33 @@ async fn register_account(
     Ok(())
 }
 
-async fn register_xwing_key(
+async fn verify_xwing_registration(
     client: &Client,
     base_url: &str,
     scalar: &[u8; 32],
     kid: &[u8; 32],
-) -> eyre::Result<()> {
-    let challenge: ChallengeResponse = bitcode::decode(
-        &client
-            .get(format!("{}/api/account/{}/challenge", base_url, hex(kid)))
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?,
-    )?;
+) -> eyre::Result<bool> {
+    let url = format!("{}/api/account/{}/registration", base_url, hex(kid));
+    let response = client.get(&url).send().await?;
+    // Older servers can serve their browser app for this unknown GET route.
+    if response.status() == StatusCode::NOT_FOUND
+        || (response.status().is_success()
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+                }))
+    {
+        return Ok(false);
+    }
+    let registration: AccountRegistrationChallenge =
+        bitcode::decode(&response.error_for_status()?.bytes().await?)?;
+    let challenge = registration.challenge;
     let challenge_response = open_challenge(
         scalar,
         &challenge.ephemeral_pub,
@@ -439,10 +461,37 @@ async fn register_xwing_key(
         &challenge.sealed,
     )
     .map_err(|e| eyre::eyre!("Failed to solve account challenge: {}", e))?;
-    let request = AccountXWingKeyRequest {
+    let xwing_response = decapsulate_xwing_account(scalar, &registration.xwing_ciphertext)
+        .map_err(|e| eyre::eyre!("Failed to solve X-Wing challenge: {e}"))?;
+    let request = AccountRegistrationProof {
         public_key: derive_xwing_account_public_key(scalar)
             .map_err(|e| eyre::eyre!("Failed to derive X-Wing key: {}", e))?,
         challenge_response,
+        xwing_response,
+    };
+    let response = client
+        .post(url)
+        .body(bitcode::encode(&request))
+        .send()
+        .await?
+        .error_for_status()?;
+    let confirmation: AccountXWingKeyResponse = bitcode::decode(&response.bytes().await?)?;
+    if confirmation.public_key != request.public_key {
+        eyre::bail!("The server confirmed a different X-Wing public key");
+    }
+    Ok(true)
+}
+
+async fn confirm_xwing_key(
+    client: &Client,
+    base_url: &str,
+    scalar: &[u8; 32],
+    kid: &[u8; 32],
+    public_key: &[u8],
+) -> eyre::Result<()> {
+    let request = AccountXWingKeyRequest {
+        public_key: public_key.to_vec(),
+        challenge_response: solve_login_challenge(client, base_url, scalar, kid).await?,
     };
     let response = client
         .post(format!("{}/api/account/{}/xwing", base_url, hex(kid)))
@@ -450,7 +499,10 @@ async fn register_xwing_key(
         .send()
         .await?
         .error_for_status()?;
-    let _: AccountXWingKeyResponse = bitcode::decode(&response.bytes().await?)?;
+    let confirmation: AccountXWingKeyResponse = bitcode::decode(&response.bytes().await?)?;
+    if confirmation.public_key.as_slice() != public_key {
+        eyre::bail!("The server confirmed a different X-Wing public key");
+    }
     Ok(())
 }
 
@@ -482,13 +534,16 @@ async fn login_account(client: &Client, base_url: &str) -> eyre::Result<()> {
     ))?);
     let (scalar, pubkey, legacy_kid, xwing_kid) =
         unlock_account(&password).map_err(|e| eyre::eyre!("{} {}", "Error:".red().bold(), e))?;
-    let resp = client
-        .get(format!("{}/api/account/{}", base_url, hex(&xwing_kid)))
-        .send()
-        .await?;
+    let profile_url = format!("{}/api/account/{}", base_url, hex(&xwing_kid));
+    let mut resp = client.get(&profile_url).send().await?;
+    if resp.status() == StatusCode::NOT_FOUND
+        && verify_xwing_registration(client, base_url, &scalar, &xwing_kid).await?
+    {
+        resp = client.get(&profile_url).send().await?;
+    }
     if resp.status().is_success() {
         let profile: AccountProfileResponse = bitcode::decode(&resp.bytes().await?)?;
-        register_xwing_key(client, base_url, &scalar, &xwing_kid).await?;
+        prove_account_login(client, base_url, &scalar, &xwing_kid).await?;
         print_profile("Logged in as:", &profile);
     } else {
         let legacy = client
@@ -528,12 +583,12 @@ async fn login_account(client: &Client, base_url: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-async fn prove_account_login(
+async fn solve_login_challenge(
     client: &Client,
     base_url: &str,
     scalar: &[u8; 32],
     kid: &[u8; 32],
-) -> eyre::Result<()> {
+) -> eyre::Result<[u8; 32]> {
     let challenge: ChallengeResponse = bitcode::decode(
         &client
             .get(format!("{}/api/account/{}/challenge", base_url, hex(kid)))
@@ -543,13 +598,22 @@ async fn prove_account_login(
             .bytes()
             .await?,
     )?;
-    let response = open_challenge(
+    open_challenge(
         scalar,
         &challenge.ephemeral_pub,
         &challenge.nonce,
         &challenge.sealed,
     )
-    .map_err(|e| eyre::eyre!("Failed to solve account challenge: {e}"))?;
+    .map_err(|e| eyre::eyre!("Failed to solve account challenge: {e}"))
+}
+
+async fn prove_account_login(
+    client: &Client,
+    base_url: &str,
+    scalar: &[u8; 32],
+    kid: &[u8; 32],
+) -> eyre::Result<()> {
+    let response = solve_login_challenge(client, base_url, scalar, kid).await?;
     let proof = format!(
         "{}:{}",
         hex(kid),
@@ -735,8 +799,30 @@ async fn account_paste_get(
     .await
 }
 
-/// Shared tail of `get`: send the burn receipt (if any), decrypt all chunks,
-/// and write the plaintext to stdout, a file, or a path.
+fn write_new_output_file(path: &std::path::Path, data: &[u8]) -> eyre::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            eyre::eyre!(
+                "Refusing to overwrite existing file '{}'; choose another --output path",
+                path.display()
+            )
+        } else {
+            eyre::eyre!("Failed to create '{}': {}", path.display(), error)
+        }
+    })?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Authenticate and decrypt the full paste, write it, then acknowledge the burn.
 async fn finish_decrypt(
     client: &Client,
     base_url: &str,
@@ -906,27 +992,53 @@ async fn finish_decrypt(
         }
     }
 
-    if meta.burn_after_read {
-        let receipt = receipt.expect("burn receipt");
-        let burn_resp = client
-            .post(format!("{}/api/paste/{}/burn", base_url, id))
-            .body(receipt.to_vec())
-            .send()
-            .await?;
-        match burn_resp.status() {
-            s if s.is_success() => {
-                eprintln!("{} Paste burned after reading", "✓".green().bold());
+    deliver_paste(
+        || write_paste_output(id, meta, output.as_deref(), &decrypted),
+        || async {
+            if let Some(receipt) = receipt {
+                let burn_resp = client
+                    .post(format!("{}/api/paste/{}/burn", base_url, id))
+                    .body(receipt.to_vec())
+                    .send()
+                    .await?;
+                match burn_resp.status() {
+                    s if s.is_success() => {
+                        eprintln!("{} Paste burned after reading", "✓".green().bold());
+                    }
+                    reqwest::StatusCode::GONE | reqwest::StatusCode::NOT_FOUND => {}
+                    status => eyre::bail!(
+                        "Output written, but paste deletion was not confirmed (HTTP {status})"
+                    ),
+                }
             }
-            s if s == reqwest::StatusCode::GONE => {}
-            _ => {}
-        }
-    }
 
+            Ok(())
+        },
+    )
+    .await
+}
+
+async fn deliver_paste(
+    write: impl FnOnce() -> eyre::Result<()>,
+    acknowledge: impl AsyncFnOnce() -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    write()?;
+    acknowledge().await
+}
+
+fn write_paste_output(
+    id: &str,
+    meta: &mitsuzo_types::GetPasteHeader,
+    output: Option<&str>,
+    decrypted: &[u8],
+) -> eyre::Result<()> {
     if let Some(output_path) = output {
         if output_path == "-" {
-            io::stdout().write_all(&decrypted)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(decrypted)?;
+            stdout.flush()?;
         } else {
-            std::fs::write(output_path, &decrypted)?;
+            write_new_output_file(Path::new(output_path), decrypted)?;
             println!(
                 "{} Saved to {} ({:.2})",
                 "✓".green().bold(),
@@ -943,7 +1055,7 @@ async fn finish_decrypt(
                         .and_then(|n| n.to_str())
                         .map(String::from)
                         .unwrap_or_else(|| format!("paste_{}", id));
-                    std::fs::write(&safe, &decrypted)?;
+                    write_new_output_file(Path::new(&safe), decrypted)?;
                     println!(
                         "{} Saved to {} ({:.2})",
                         "✓".green().bold(),
@@ -951,11 +1063,15 @@ async fn finish_decrypt(
                         indicatif::HumanBytes(decrypted.len() as u64)
                     );
                 } else {
-                    io::stdout().write_all(&decrypted)?;
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(decrypted)?;
+                    stdout.flush()?;
                 }
             }
             DataType::Text => {
-                io::stdout().write_all(&decrypted)?;
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(decrypted)?;
+                stdout.flush()?;
             }
         }
     }
@@ -1514,6 +1630,10 @@ async fn main() -> eyre::Result<()> {
                 );
                 return Ok(());
             }
+            let download_token = meta_resp
+                .headers()
+                .get(mitsuzo_types::DOWNLOAD_TOKEN_HEADER)
+                .cloned();
             let meta_body = meta_resp.bytes().await?;
             let (meta, xnonce, _, _, blake3_integrity) =
                 split_paste_frame_with_nonce(&meta_body)
@@ -1562,6 +1682,7 @@ async fn main() -> eyre::Result<()> {
                 let client = client.clone();
                 let url = url.clone();
                 let auth = auth.clone();
+                let download_token = download_token.clone();
                 let buf = buf.clone();
                 let pb = pb.clone();
                 let dl_failed = dl_failed.clone();
@@ -1569,14 +1690,18 @@ async fn main() -> eyre::Result<()> {
                 dl.push(tokio::spawn(async move {
                     for retry in 0..3 {
                         let range = format!("bytes={}-{}", s, e);
-                        if let Ok(resp) = client
-                            .get(&url)
-                            .header("X-Password-Hash", &auth)
-                            .header("Range", &range)
-                            .send()
-                            .await
+                        let request = client.get(&url).header("Range", &range);
+                        let request = match &download_token {
+                            Some(token) => {
+                                request.header(mitsuzo_types::DOWNLOAD_TOKEN_HEADER, token)
+                            }
+                            None => request.header("X-Password-Hash", &auth),
+                        };
+                        if let Ok(resp) = request.send().await
+                            && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
                             && let Ok(data) = resp.bytes().await
                             && let Ok((_, _, _, slice, _)) = split_paste_frame_with_nonce(&data)
+                            && slice.len() as u64 == e - s + 1
                         {
                             let mut b = buf.lock().expect("download buffer mutex poisoned");
                             b[s as usize..][..slice.len()].copy_from_slice(slice);
@@ -1780,4 +1905,59 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_file_output_never_sends_burn_receipt() {
+        use std::cell::Cell;
+
+        let path = std::env::temp_dir().join(format!(
+            "mitsuzo-cli-burn-output-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        write_new_output_file(&path, b"existing").expect("create output");
+        let acknowledged = Cell::new(false);
+        let result = deliver_paste(
+            || write_new_output_file(&path, b"plaintext"),
+            async || {
+                acknowledged.set(true);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!acknowledged.get());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+
+        std::fs::remove_file(&path).unwrap();
+        deliver_paste(
+            || write_new_output_file(&path, b"plaintext"),
+            async || {
+                assert_eq!(std::fs::read(&path).unwrap(), b"plaintext");
+                acknowledged.set(true);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(acknowledged.get());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn output_file_creation_refuses_to_overwrite() {
+        let path =
+            std::env::temp_dir().join(format!("mitsuzo-cli-output-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        write_new_output_file(&path, b"first").expect("create output");
+        let error = write_new_output_file(&path, b"second").expect_err("must not overwrite");
+        assert!(error.to_string().contains("Refusing to overwrite"));
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        let _ = std::fs::remove_file(&path);
+    }
 }

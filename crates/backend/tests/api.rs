@@ -492,6 +492,31 @@ async fn failed_password_checks_are_rate_limited_per_ip_and_paste() {
         .expect("init request");
     assert_eq!(response.status(), StatusCode::OK);
     let paste: InitPasteResponse = bitcode::decode(&body_bytes(response).await).unwrap();
+    let token = b64(&paste.upload_token);
+    let response = router
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            &format!("/paste/{}/chunk/0", paste.id),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            vec![0u8; 32],
+        ))
+        .await
+        .expect("upload");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("/paste/{}/complete", paste.id),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            vec![],
+        ))
+        .await
+        .expect("complete");
+    assert_eq!(response.status(), StatusCode::OK);
 
     for attempt in 0..10 {
         let response = router
@@ -562,15 +587,17 @@ async fn rejects_new_x25519_only_recipient_pastes() {
 #[tokio::test]
 async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
     use mitsuzo_types::{
-        AccountProfileResponse, AccountXWingKeyRequest, AccountXWingKeyResponse, ChallengeResponse,
-        RecipientAuthChallenge, RecipientEnvelope, RegisterAccountRequest, XWingCreatePasteRequest,
+        AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+        AccountXWingKeyRequest, AccountXWingKeyResponse, GetSaltResponse, InboxResponse,
+        PasteAuthMode, RecipientEnvelope, RegisterAccountRequest, XWingCreatePasteRequest,
         encode_xwing_create, split_paste_frame_with_nonce,
     };
     use mitsuzo_utils::{
-        XWING_CIPHERTEXT_SIZE, decrypt_chunk_into, decrypt_xchacha_chunk_into,
-        derive_xwing_account_public_key, encrypt_chunk_into, encrypt_xchacha_chunk_into,
-        generate_x25519_keypair, open_challenge, open_content_key_for_xwing_account,
-        open_content_key_for_xwing_shared, seal_content_key_for_xwing,
+        XWING_CIPHERTEXT_SIZE, decapsulate_xwing_account, decrypt_chunk_into,
+        decrypt_xchacha_chunk_into, derive_xwing_account_public_key, encrypt_chunk_into,
+        encrypt_xchacha_chunk_into, generate_x25519_keypair, open_challenge,
+        open_content_key_for_xwing_account, open_content_key_for_xwing_shared,
+        seal_content_key_for_xwing,
     };
 
     let (state, dir) = test_state(false).await;
@@ -613,9 +640,11 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
     let _: AccountProfileResponse = bitcode::decode(&body_bytes(response).await).unwrap();
 
+    // Pending registrations are hidden and cannot publish keys until both
+    // private-key proofs succeed.
     let response = router
         .clone()
         .oneshot(request(
@@ -627,19 +656,17 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let registered_key: AccountXWingKeyResponse =
-        bitcode::decode(&body_bytes(response).await).unwrap();
-    assert_eq!(registered_key.public_key, xwing_public_key);
-    let unauthenticated_update = AccountXWingKeyRequest {
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let unauthenticated_update = AccountRegistrationProof {
         public_key: derive_xwing_account_public_key(&recipient_secret).unwrap(),
         challenge_response: [0; 32],
+        xwing_response: [0; 32],
     };
     let response = router
         .clone()
         .oneshot(request(
             Method::POST,
-            &format!("/account/{kid_hex}/xwing"),
+            &format!("/account/{kid_hex}/registration"),
             peer,
             &[],
             encode(&unauthenticated_update),
@@ -652,7 +679,7 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         .clone()
         .oneshot(request(
             Method::GET,
-            &format!("/account/{kid_hex}/challenge"),
+            &format!("/account/{kid_hex}/registration"),
             peer,
             &[],
             vec![],
@@ -660,7 +687,9 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let challenge: ChallengeResponse = bitcode::decode(&body_bytes(response).await).unwrap();
+    let registration: AccountRegistrationChallenge =
+        bitcode::decode(&body_bytes(response).await).unwrap();
+    let challenge = registration.challenge;
     let challenge_response = open_challenge(
         &recipient_secret,
         &challenge.ephemeral_pub,
@@ -668,15 +697,18 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         &challenge.sealed,
     )
     .unwrap();
-    let set_key = AccountXWingKeyRequest {
+    let xwing_response =
+        decapsulate_xwing_account(&recipient_secret, &registration.xwing_ciphertext).unwrap();
+    let set_key = AccountRegistrationProof {
         public_key: xwing_public_key.clone(),
         challenge_response,
+        xwing_response,
     };
     let response = router
         .clone()
         .oneshot(request(
             Method::POST,
-            &format!("/account/{kid_hex}/xwing"),
+            &format!("/account/{kid_hex}/registration"),
             peer,
             &[],
             encode(&set_key),
@@ -702,6 +734,88 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
     let fetched: AccountXWingKeyResponse = bitcode::decode(&body_bytes(response).await).unwrap();
     assert_eq!(fetched.public_key, xwing_public_key);
 
+    #[derive(bitcode::Encode, bitcode::Decode)]
+    struct LegacyChallenge {
+        ephemeral_pub: [u8; 32],
+        nonce: [u8; 12],
+        sealed: [u8; 48],
+    }
+    #[derive(bitcode::Decode)]
+    struct LegacyRecipientChallenge {
+        challenge: LegacyChallenge,
+    }
+
+    async fn legacy_proof(
+        router: &axum::Router,
+        kid: &str,
+        peer: &str,
+        scalar: &[u8; 32],
+    ) -> [u8; 32] {
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/account/{kid}/challenge"),
+                peer,
+                &[],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let wire = body_bytes(response).await;
+        let challenge: LegacyChallenge = bitcode::decode(&wire).unwrap();
+        assert_eq!(wire, encode(&challenge));
+        open_challenge(
+            scalar,
+            &challenge.ephemeral_pub,
+            &challenge.nonce,
+            &challenge.sealed,
+        )
+        .unwrap()
+    }
+
+    async fn inbox(
+        router: &axum::Router,
+        kid: &str,
+        peer: &str,
+        scalar: &[u8; 32],
+    ) -> InboxResponse {
+        let proof = format!(
+            "{kid}:{}",
+            b64(&legacy_proof(router, kid, peer, scalar).await)
+        );
+        let response = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/account/{kid}/inbox"),
+                peer,
+                &[("x-account-proof", &proof)],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        bitcode::decode(&body_bytes(response).await).unwrap()
+    }
+
+    let confirmation = AccountXWingKeyRequest {
+        public_key: xwing_public_key.clone(),
+        challenge_response: legacy_proof(&router, &kid_hex, peer, &recipient_secret).await,
+    };
+    let response = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("/account/{kid_hex}/xwing"),
+            peer,
+            &[],
+            encode(&confirmation),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     for xchacha in [false, true] {
         let key = [if xchacha { 65 } else { 64 }; 32];
         let text = if xchacha {
@@ -747,6 +861,8 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
         } else {
             encrypt_chunk_into(text, &key, &base_nonce, 0, &mut ciphertext).unwrap();
         }
+        let uploading = inbox(&router, &kid_hex, peer, &recipient_secret).await;
+        assert!(!uploading.pastes.iter().any(|paste| paste.id == init.id));
         let response = router
             .clone()
             .oneshot(request(
@@ -772,6 +888,25 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
+        let finalized = inbox(&router, &kid_hex, peer, &recipient_secret).await;
+        assert!(finalized.pastes.iter().any(|paste| paste.id == init.id));
+        let salt_probe = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/paste/{}/salt", init.id),
+                peer,
+                &[],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(salt_probe.status(), StatusCode::OK);
+        let salt: GetSaltResponse = bitcode::decode(&body_bytes(salt_probe).await).unwrap();
+        assert_eq!(salt.mode, PasteAuthMode::Recipient);
+        assert!(salt.salt.is_none());
+        assert_eq!(salt.recipient.unwrap().kid, kid);
+
         let response = router
             .clone()
             .oneshot(request(
@@ -784,7 +919,7 @@ async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let challenge: RecipientAuthChallenge =
+        let challenge: LegacyRecipientChallenge =
             bitcode::decode(&body_bytes(response).await).unwrap();
         let answer = open_challenge(
             &recipient_secret,

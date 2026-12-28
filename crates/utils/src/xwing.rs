@@ -93,6 +93,15 @@ pub fn derive_xwing_account_public_key(account_scalar: &[u8; 32]) -> Result<Vec<
     XWingAccountKeyEncapsulation::public_key(account_scalar)
 }
 
+/// Decapsulate a server challenge ciphertext with the account's X-Wing seed
+/// scalar, proving possession of the X-Wing private key bound to the account.
+pub fn decapsulate_xwing_account(
+    account_scalar: &[u8; 32],
+    ciphertext: &[u8],
+) -> Result<[u8; 32], String> {
+    XWingAccountKeyEncapsulation::decapsulate(account_scalar, ciphertext)
+}
+
 fn derive_public_key(seed: &[u8; 32], info: &[u8]) -> Result<Vec<u8>, String> {
     let mut decapsulation_seed = crate::hkdf_expand_sha256(seed, info);
     let decapsulation_key = DecapsulationKey::from(decapsulation_seed);

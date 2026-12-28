@@ -74,6 +74,11 @@ pub fn api_section() -> Element {
                     desc: t!("docs-api-account"),
                 }
                 api_row {
+                    method: "GET / POST",
+                    path: "/api/account/{{kid}}/registration",
+                    desc: t!("docs-api-account-registration"),
+                }
+                api_row {
                     method: "GET",
                     path: "/api/account/{{kid}}",
                     desc: t!("docs-api-account-get"),

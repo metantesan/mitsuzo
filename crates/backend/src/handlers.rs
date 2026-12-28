@@ -10,15 +10,16 @@ use base64::{Engine as _, engine::general_purpose};
 use bitcode::{decode, encode};
 use futures::stream::{self, StreamExt};
 use mitsuzo_types::{
-    AccountProfileResponse, AccountRecord, AccountXWingKeyRequest, AccountXWingKeyResponse,
-    CHUNK_SIZE, ChallengeResponse, ChangeNameRequest, ChangePasswordRequest, ChunkInfoResponse,
-    CreatePasteHeader, FailedAttempt, GetPasteHeader, GetSaltResponse, GetStatsResponse,
-    InboxResponse, InitPasteResponse, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge,
-    RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
+    AccountProfileResponse, AccountRecord, AccountRegistrationChallenge, AccountRegistrationProof,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, CHUNK_SIZE, ChallengeResponse,
+    ChangeNameRequest, ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, FailedAttempt,
+    GetPasteHeader, GetSaltResponse, GetStatsResponse, InboxResponse, InitPasteResponse,
+    PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
+    RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
 };
 use mitsuzo_utils::{
     KeyEncapsulation, XWING_PUBLIC_KEY_SIZE, XWingKeyEncapsulation, generate_x25519_keypair,
-    get_ciphertext_size, get_plaintext_size, kid_from_xwing_pubkey, seal_challenge, sha256_digest,
+    get_plaintext_size, kid_from_xwing_pubkey, seal_challenge, sha256_digest,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -208,8 +209,7 @@ pub async fn install_script(headers: HeaderMap) -> Result<Response, StatusCode> 
 }
 
 fn validate_id(id: &str) -> Result<(), StatusCode> {
-    id.chars()
-        .all(|c| c.is_ascii_digit())
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
         .then_some(())
         .ok_or(StatusCode::NOT_FOUND)
 }
@@ -229,16 +229,22 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_digest(data)
 }
 
-/// Authenticate an in-progress upload: the caller must present the per-paste
-/// token issued by `POST /paste` in the `X-Upload-Token` header. Verified
-/// against the stored `SHA-256(token)` in constant time.
+fn decoded_password_header(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let provided = headers
+        .get("X-Password-Hash")
+        .and_then(|value| value.to_str().ok())?;
+    let decoded = general_purpose::STANDARD.decode(provided).ok()?;
+    decoded.try_into().ok()
+}
+
+/// Authenticate an in-progress upload using the per-paste token issued by
+/// `POST /paste`, verified in constant time against the stored hash.
 async fn verify_upload_token(
-    db: &crate::db::DataStore,
-    id: &str,
+    paste: &crate::entities::paste::Model,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
-    let Some(stored) = db.get_upload_token_hash(id).await else {
-        // Legacy paste with no token on record, or unknown/expired id.
+    let Some(stored) = paste.upload_token_hash.as_ref() else {
+        // Legacy paste with no token on record.
         return Err(StatusCode::FORBIDDEN);
     };
     let Some(provided) = headers
@@ -250,29 +256,36 @@ async fn verify_upload_token(
     let token = general_purpose::STANDARD
         .decode(provided)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if constant_time_eq(&sha256(&token), &stored) {
+    if constant_time_eq(&sha256(&token), stored) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
-/// Remaining try count and TTL in seconds, read after a failed attempt so the
-/// 401 response body can reflect the server's authoritative state.
-async fn remaining_attempts(db: &crate::db::DataStore, id: &str) -> (u32, u64) {
-    let Some(meta) = db.get_meta(id).await else {
-        return (0, 0);
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let ttl = if meta.expiration_timestamp > 0 && meta.expiration_timestamp > now {
-        meta.expiration_timestamp - now
+fn remaining_from_model(model: &crate::entities::paste::Model) -> (u32, u64) {
+    let now = epoch_secs();
+    let ttl = if model.expiration_timestamp > 0 && model.expiration_timestamp as u64 > now {
+        model.expiration_timestamp as u64 - now
     } else {
         0
     };
-    (meta.try_count, ttl)
+    (std::cmp::max(model.try_count, 0) as u32, ttl)
+}
+
+fn max_cipher_len_for_paste(model: &crate::entities::paste::Model) -> Option<u64> {
+    let meta = crate::db::meta_from_model(model)?;
+    let chunks = u64::from(meta.total_chunks);
+    let commitment = if meta.blake3_integrity {
+        mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN as u64
+    } else {
+        0
+    };
+    Some(
+        chunks
+            .saturating_mul(CHUNK_SIZE as u64 + 16)
+            .saturating_add(commitment),
+    )
 }
 
 #[derive(Debug)]
@@ -284,6 +297,17 @@ pub(crate) enum ApiError {
 impl From<StatusCode> for ApiError {
     fn from(status: StatusCode) -> Self {
         ApiError::Status(status)
+    }
+}
+
+impl From<crate::db::OpenContentError> for ApiError {
+    fn from(error: crate::db::OpenContentError) -> Self {
+        match error {
+            crate::db::OpenContentError::NotFound => StatusCode::NOT_FOUND,
+            crate::db::OpenContentError::Unauthorized => StatusCode::UNAUTHORIZED,
+            crate::db::OpenContentError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
     }
 }
 
@@ -300,67 +324,40 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn verify_password(
+/// Verify the password while reserving the guess budget for failed checks.
+async fn authenticate_password(
     state: &AppState,
-    id: &str,
+    paste: &crate::entities::paste::Model,
     headers: &HeaderMap,
     client_ip: &str,
-) -> Result<(), ApiError> {
-    let Some(stored_hash) = state.db.get_password_hash(id).await else {
-        return Err(ApiError::Status(StatusCode::NOT_FOUND));
-    };
-    let Some(provided_hash_str) = headers
-        .get("X-Password-Hash")
-        .and_then(|value| value.to_str().ok())
-    else {
-        record_password_failure(state, id, client_ip).await?;
-        let (try_count, ttl) = remaining_attempts(&state.db, id).await;
-        return Err(ApiError::Unauthorized { try_count, ttl });
-    };
-    let provided_hash = match general_purpose::STANDARD.decode(provided_hash_str) {
-        Ok(h) => h,
-        Err(_) => {
-            record_password_failure(state, id, client_ip).await?;
-            let (try_count, ttl) = remaining_attempts(&state.db, id).await;
-            return Err(ApiError::Unauthorized { try_count, ttl });
-        }
-    };
-
-    if !constant_time_eq(&provided_hash, &stored_hash) {
-        record_password_failure(state, id, client_ip).await?;
-        let (try_count, ttl) = remaining_attempts(&state.db, id).await;
-        return Err(ApiError::Unauthorized { try_count, ttl });
-    }
-    Ok(())
-}
-
-async fn record_password_failure(
-    state: &AppState,
-    id: &str,
-    client_ip: &str,
-) -> Result<(), ApiError> {
-    let ip_allowed = state
-        .limiter
-        .check(&format!("password-fail:ip:{client_ip}"), 30, 60)
-        .await;
-    let paste_allowed = state
-        .limiter
-        .check(&format!("password-fail:paste:{client_ip}:{id}"), 10, 60)
-        .await;
-    if !ip_allowed || !paste_allowed {
-        return Err(ApiError::Status(StatusCode::TOO_MANY_REQUESTS));
-    }
-    state
+) -> Result<[u8; 32], ApiError> {
+    let provided = decoded_password_header(headers);
+    match state
         .db
-        .decrement_try_count(id)
+        .verify_password_attempt(&paste.uid, provided.as_ref(), &state.limiter, client_ip)
         .await
-        .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-    state.db.increment_fail().await;
-    Ok(())
+    {
+        Ok(crate::db::PasswordCheck::Matched) => {
+            Ok(provided.ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?)
+        }
+        Ok(crate::db::PasswordCheck::Wrong { remaining, ttl }) => {
+            state.db.increment_fail().await;
+            Err(ApiError::Unauthorized {
+                try_count: remaining,
+                ttl,
+            })
+        }
+        Ok(crate::db::PasswordCheck::Missing { remaining, ttl }) => Err(ApiError::Unauthorized {
+            try_count: remaining,
+            ttl,
+        }),
+        Ok(crate::db::PasswordCheck::NotFound) => Err(ApiError::Status(StatusCode::NOT_FOUND)),
+        Ok(crate::db::PasswordCheck::RateLimited) => {
+            Err(ApiError::Status(StatusCode::TOO_MANY_REQUESTS))
+        }
+        Err(_) => Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
 }
-
-// Client identity is resolved by the `ClientIp` extractor (see `crate::client`),
-// which honors forwarded headers only when `MITSUZO_TRUST_PROXY` is enabled.
 
 pub async fn init_paste(
     State(state): State<AppState>,
@@ -420,9 +417,6 @@ pub async fn init_paste(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Auth mode is inferred: recipient mode (recipient set, password fields
-    // all None) xor password mode (all three password fields Some). Reject
-    // mixed or empty credential sets.
     let recipient_mode = header.recipient.is_some();
     let password_mode = match (&header.salt, &header.password_hash, &header.key) {
         (Some(_), Some(_), Some(_)) => true,
@@ -439,8 +433,6 @@ pub async fn init_paste(
         let Some(recipient) = &header.recipient else {
             return Err(StatusCode::BAD_REQUEST);
         };
-        // If the recipient account exists, its public key must match the one
-        // the client sealed to — otherwise the envelope cannot be opened.
         if let Some(ciphertext) = xwing_ciphertext.as_ref() {
             if ciphertext.len() != mitsuzo_utils::XWING_CIPHERTEXT_SIZE {
                 return Err(StatusCode::BAD_REQUEST);
@@ -459,11 +451,9 @@ pub async fn init_paste(
                 return Err(StatusCode::BAD_REQUEST);
             }
         } else {
-            // Accept only X-Wing-marked recipient envelopes for new pastes.
-            // Legacy X25519 envelopes remain readable, but cannot be created.
             return Err(StatusCode::BAD_REQUEST);
         }
-    } else if xwing_ciphertext.is_some() {
+    } else if xwing_ciphertext.is_some() || header.recipient_pub.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -472,7 +462,6 @@ pub async fn init_paste(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
-    // Reject pastes whose estimated size exceeds the configured maximum before writing anything.
     let estimated_size = u64::from(header.total_chunks) * CHUNK_SIZE as u64;
     if estimated_size > state.config.max_file_size {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -514,12 +503,9 @@ pub async fn upload_chunk(
     Path((id, chunk_index)): Path<(String, u32)>,
     client_ip: ClientIp,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(), StatusCode> {
     validate_id(&id)?;
-    // Uploads are separately rate-limited because a client can otherwise
-    // initialize a small number of pastes and use unlimited chunk requests
-    // to consume bandwidth/storage on a public demo.
     let ip = client_ip.0;
     if !state
         .limiter
@@ -528,44 +514,72 @@ pub async fn upload_chunk(
     {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    // Only the sender that initialized the paste may write its chunks.
-    verify_upload_token(&state.db, &id, &headers).await?;
-    if body.len() > UPLOAD_CHUNK_SIZE {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    // Enforce the configured maximum paste size across the whole upload.
-    let max_cipher_len = (get_ciphertext_size(state.config.max_file_size as usize) as u64)
-        .saturating_add(mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN as u64);
-    let write_end = u64::from(chunk_index) * UPLOAD_CHUNK_SIZE as u64 + body.len() as u64;
-    if write_end > max_cipher_len {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    if let Some(meta) = state.db.get_meta(&id).await {
-        // Reject uploads to pastes that have already expired; cleanup may
-        // not have deleted the row yet.
-        if meta.expiration_timestamp > 0 && meta.expiration_timestamp <= epoch_secs() {
-            return Err(StatusCode::NOT_FOUND);
-        }
-    } else {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    state
+    let paste = state
         .db
-        .append_chunk(&id, chunk_index, &body)
+        .resolve_paste(&id)
         .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    // Authenticate and validate metadata/limits before touching the body.
+    verify_upload_token(&paste, &headers).await?;
+    if !crate::db::can_append(&paste) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let max_len = max_cipher_len_for_paste(&paste).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let offset = u64::from(chunk_index) * UPLOAD_CHUNK_SIZE as u64;
+    if offset >= max_len {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let max_body = max_len.saturating_sub(offset).min(UPLOAD_CHUNK_SIZE as u64);
+    if let Some(content_length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        && (content_length == 0 || content_length > max_body)
+    {
+        return Err(if content_length == 0 {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::PAYLOAD_TOO_LARGE
+        });
+    }
+    let body = axum::body::to_bytes(body, UPLOAD_CHUNK_SIZE)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if body.len() as u64 > max_body {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    match state.db.append_chunk(&paste.uid, chunk_index, &body).await {
+        Ok(()) => Ok(()),
+        Err(crate::db::AppendChunkError::NotFound) => Err(StatusCode::NOT_FOUND),
+        Err(crate::db::AppendChunkError::NotUploading) => Err(StatusCode::CONFLICT),
+        Err(crate::db::AppendChunkError::Conflict) => Err(StatusCode::CONFLICT),
+        Err(crate::db::AppendChunkError::PayloadTooLarge) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(crate::db::AppendChunkError::Storage) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 pub async fn get_chunk_info(
     State(state): State<AppState>,
+    client_ip: ClientIp,
     Path(id): Path<String>,
 ) -> Result<Vec<u8>, StatusCode> {
     validate_id(&id)?;
-    if state.db.get_meta(&id).await.is_none() {
-        return Err(StatusCode::NOT_FOUND);
+    if !state
+        .limiter
+        .check(&format!("chunks:{}", client_ip.0), 60, 60)
+        .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let received = state.db.get_received_chunks(&id).await;
+    let paste = state
+        .db
+        .resolve_paste(&id)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let received = state.db.get_received_chunks(&paste.uid).await;
     Ok(encode(&ChunkInfoResponse { received }))
 }
 
@@ -575,21 +589,25 @@ pub async fn complete_paste(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     validate_id(&id)?;
-    let Some(meta) = state.db.get_meta(&id).await else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    verify_upload_token(&state.db, &id, &headers).await?;
-    // Every chunk must have arrived before the paste is considered complete;
-    // otherwise a partial upload would be served as if it were whole.
-    if !state
+    let paste = state
         .db
-        .upload_is_complete(&id, meta.total_chunks, meta.blake3_integrity)
+        .resolve_paste(&id)
         .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    verify_upload_token(&paste, &headers).await?;
+    match state
+        .db
+        .finalize_paste(&paste.uid)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
-        return Err(StatusCode::CONFLICT);
+        crate::db::FinalizeOutcome::Finalized => {
+            info!(id = %id, "paste completed");
+            Ok(StatusCode::OK)
+        }
+        crate::db::FinalizeOutcome::Incomplete => Err(StatusCode::CONFLICT),
+        crate::db::FinalizeOutcome::NotFound => Err(StatusCode::NOT_FOUND),
     }
-    info!(id = %id, "paste completed");
-    Ok(StatusCode::OK)
 }
 
 /// Delete an in-progress paste when its creator cancels the upload. The
@@ -600,9 +618,22 @@ pub async fn cancel_paste(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     validate_id(&id)?;
-    verify_upload_token(&state.db, &id, &headers).await?;
-    state.db.delete_paste(&id).await;
-    Ok(StatusCode::NO_CONTENT)
+    let paste = state
+        .db
+        .resolve_paste(&id)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    verify_upload_token(&paste, &headers).await?;
+    match state
+        .db
+        .cancel_upload(&paste.uid)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        crate::db::DeleteUploadOutcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        crate::db::DeleteUploadOutcome::NotUploading => Err(StatusCode::CONFLICT),
+        crate::db::DeleteUploadOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+    }
 }
 
 pub async fn get_salt(
@@ -618,46 +649,40 @@ pub async fn get_salt(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     validate_id(&id)?;
-    // Tells the client which authentication the paste uses: `salt: Some`
-    // → password mode; `salt: None` → recipient/audience mode. Only the
-    // salt field ever needs to be served without authentication — all other
-    // metadata arrives in the authenticated /data metadata frame.
-    let has_meta = state
+    let paste = state
         .db
-        .get_meta(&id)
+        .resolve_paste(&id)
         .await
-        .is_some_and(|m| m.expiration_timestamp == 0 || m.expiration_timestamp > epoch_secs());
-    if !has_meta {
-        return Err(StatusCode::NOT_FOUND);
+        .filter(crate::db::is_downloadable)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if paste.recipient_pub.is_some() {
+        let kid: [u8; 32] = paste
+            .recipient_kid
+            .as_deref()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut kid_prefix = [0; 20];
+        kid_prefix.copy_from_slice(&kid[..20]);
+        return Ok(encode(&GetSaltResponse {
+            mode: PasteAuthMode::Recipient,
+            salt: None,
+            recipient: Some(PasteRecipientInfo {
+                kid,
+                kid_prefix,
+                name: None,
+            }),
+        }));
     }
-    let meta = state.db.get_meta(&id).await.ok_or(StatusCode::NOT_FOUND)?;
-    let raw_salt = state.db.get_salt(&id).await.unwrap_or_default();
-    let recipient = if raw_salt.is_empty() {
-        // Recipient/audience mode: say who can open it, pre-auth, so a client
-        // can show "encrypted to <name> (0x…)" on page load.
-        let recipient_kid = meta.recipient_kid.unwrap_or_default();
-        let mut kid_prefix = [0u8; 20];
-        kid_prefix.copy_from_slice(&recipient_kid[..20]);
-        Some(PasteRecipientInfo {
-            kid: recipient_kid,
-            kid_prefix,
-            name: None,
-        })
-    } else {
-        None
-    };
+
+    let salt = state
+        .db
+        .get_salt(&paste.uid)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(encode(&GetSaltResponse {
-        mode: if raw_salt.is_empty() {
-            PasteAuthMode::Recipient
-        } else {
-            PasteAuthMode::Password
-        },
-        salt: if raw_salt.is_empty() {
-            None
-        } else {
-            Some(raw_salt)
-        },
-        recipient,
+        mode: PasteAuthMode::Password,
+        salt: Some(salt),
+        recipient: None,
     }))
 }
 
@@ -675,20 +700,25 @@ pub(crate) async fn get_paste(
     headers: HeaderMap,
 ) -> Result<Response<Body>, ApiError> {
     validate_id(&id)?;
-    verify_password(&state, &id, &headers, &client_ip.0).await?;
-
-    let nonce = state.db.get_nonce(&id).await.ok_or(StatusCode::NOT_FOUND)?;
-    let file_path = state
+    let paste = state
         .db
-        .get_content_path(&id)
+        .resolve_paste(&id)
+        .await
+        .filter(crate::db::is_downloadable)
+        .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
+    let password_hash = authenticate_password(&state, &paste, &headers, &client_ip.0).await?;
+    let nonce = state
+        .db
+        .get_nonce(&paste.uid)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
-    let meta = state.db.get_meta(&id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let content = state
+        .db
+        .open_finalized_content(&paste.uid, Some(sha256(&password_hash)))
+        .await?;
+    let meta = crate::db::meta_from_model(&paste).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let file_meta = tokio::fs::metadata(&file_path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let content_len = file_meta.len() as usize;
+    let content_len = content.len as usize;
     let content_len_for_size = content_len
         .checked_sub(if meta.blake3_integrity {
             mitsuzo_types::BLAKE3_COMMITMENT_CIPHERTEXT_LEN
@@ -718,11 +748,10 @@ pub(crate) async fn get_paste(
     if nonce.len() != 12 && xchacha_nonce.is_none() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
-    let key = state.db.get_key(&id).await;
-    let (try_count, ttl) = remaining_attempts(&state.db, &id).await;
+    let (try_count, ttl) = remaining_from_model(&paste);
 
     let header = GetPasteHeader {
-        id,
+        id: paste.id,
         nonce: nonce_arr,
         data_type: meta.data_type,
         filename: meta.filename,
@@ -730,7 +759,7 @@ pub(crate) async fn get_paste(
         total_size,
         total_chunks: meta.total_chunks,
         allow_download: meta.allow_download,
-        key,
+        key: content.key,
         try_count,
         ttl,
         burn_after_read: meta.burn_after_read,
@@ -746,12 +775,8 @@ pub(crate) async fn get_paste(
         }
     };
 
-    let file = tokio::fs::File::open(&file_path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-
     let head_stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(head)) });
-    let file_stream = stream::unfold(file, |mut f| async {
+    let file_stream = stream::unfold(content.file.take(content.len), |mut f| async {
         let mut buf = vec![0u8; 65536];
         match f.read(&mut buf).await {
             Ok(0) => None,
@@ -786,7 +811,7 @@ fn parse_kid_hex(s: &str) -> Result<Vec<u8>, ()> {
         .map_err(|_| ())
 }
 
-/// Resolve an account record from a URL kid (full hash or display prefix).
+/// Resolve a verified account record from a URL kid (full hash or display prefix).
 async fn resolve_account(
     db: &crate::db::DataStore,
     kid_str: &str,
@@ -802,6 +827,27 @@ async fn resolve_account(
             let mut prefix = [0u8; 20];
             prefix.copy_from_slice(&kid);
             Ok(db.get_account_by_prefix(&prefix).await)
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Resolve an account for challenge issuance, including pending registrations.
+async fn resolve_account_any(
+    db: &crate::db::DataStore,
+    kid_str: &str,
+) -> Result<Option<(AccountRecord, i64)>, StatusCode> {
+    let kid = parse_kid_hex(kid_str).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match kid.len() {
+        32 => {
+            let mut full = [0u8; 32];
+            full.copy_from_slice(&kid);
+            Ok(db.get_account_by_kid_unverified(&full).await)
+        }
+        20 => {
+            let mut prefix = [0u8; 20];
+            prefix.copy_from_slice(&kid);
+            Ok(db.get_account_by_prefix_unverified(&prefix).await)
         }
         _ => Err(StatusCode::BAD_REQUEST),
     }
@@ -832,7 +878,9 @@ async fn make_recipient_challenge(
     getrandom::fill(&mut secret).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (nonce, sealed) = seal_challenge(&eph_priv, recipient_pub, &secret)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    state.challenges.insert(key, eph_priv, secret).await;
+    if !state.challenges.insert(key, eph_priv, secret).await {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     Ok(encode(&RecipientAuthChallenge {
         challenge: ChallengeResponse {
             ephemeral_pub: eph_pub,
@@ -871,17 +919,17 @@ pub async fn get_paste_challenge(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     validate_id(&id)?;
-    let meta = state
+    let paste = state
         .db
-        .get_meta(&id)
+        .resolve_paste(&id)
         .await
-        .filter(|m| m.expiration_timestamp == 0 || m.expiration_timestamp > epoch_secs())
+        .filter(crate::db::is_downloadable)
         .ok_or(StatusCode::NOT_FOUND)?;
+    let meta = crate::db::meta_from_model(&paste).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let Some(recipient_pub) = meta.recipient_pub else {
-        // Password-mode paste: there is no account challenge to issue.
         return Err(StatusCode::NOT_FOUND);
     };
-    make_recipient_challenge(&state, format!("paste:{}", id), &recipient_pub).await
+    make_recipient_challenge(&state, format!("paste:{}", paste.uid), &recipient_pub).await
 }
 
 /// Parse an `X-Account-Proof: <kid>:<b64-response>` header into `(kid,
@@ -914,7 +962,7 @@ fn kid_matches(expected: &[u8], provided: &[u8]) -> bool {
 /// paste's stored recipient. Single-use challenge is consumed on success.
 async fn verify_recipient_proof(
     state: &AppState,
-    id: &str,
+    paste: &crate::entities::paste::Model,
     headers: &HeaderMap,
     meta: &mitsuzo_types::PasteMeta,
 ) -> Result<bool, ApiError> {
@@ -923,7 +971,6 @@ async fn verify_recipient_proof(
     };
     let (kid_bytes, response) = match parse_account_proof(headers) {
         Ok(parsed) => parsed,
-        // No proof presented: fall through to issuing a challenge.
         Err(StatusCode::UNAUTHORIZED) => return Ok(false),
         Err(status) => return Err(ApiError::Status(status)),
     };
@@ -932,7 +979,7 @@ async fn verify_recipient_proof(
     }
     Ok(state
         .challenges
-        .verify_and_consume(&format!("paste:{}", id), &response)
+        .verify_and_consume(&format!("paste:{}", paste.uid), &response)
         .await)
 }
 
@@ -943,24 +990,24 @@ pub(crate) async fn get_paste_data(
     headers: HeaderMap,
 ) -> Result<Response<Body>, ApiError> {
     validate_id(&id)?;
-    let meta = state
+    let paste = state
         .db
-        .get_meta(&id)
+        .resolve_paste(&id)
         .await
+        .filter(crate::db::is_downloadable)
         .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
-    // Enforce expiration for both auth modes. Password mode also gets this
-    // via `get_password_hash`, but recipient mode would otherwise keep
-    // serving an expired paste until the periodic cleanup removes it.
-    if meta.expiration_timestamp > 0 && meta.expiration_timestamp <= epoch_secs() {
-        return Err(ApiError::Status(StatusCode::NOT_FOUND));
-    }
+    let meta = crate::db::meta_from_model(&paste)
+        .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    // Recipient-mode pastes authenticate via the X-Account-Proof challenge
-    // instead of X-Password-Hash. The proof is single-use and short-TTL.
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_range);
+    let mut issue_grant = false;
     let mut recipient_envelope: Option<RecipientEnvelope> = None;
-    if meta.recipient_pub.is_some() {
-        let challenge_key = format!("paste:{}", id);
-        if !verify_recipient_proof(&state, &id, &headers, &meta).await? {
+    let password_binding = if meta.recipient_pub.is_some() {
+        let challenge_key = format!("paste:{}", paste.uid);
+        if !verify_recipient_proof(&state, &paste, &headers, &meta).await? {
             let recipient_pub = meta
                 .recipient_pub
                 .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -969,17 +1016,33 @@ pub(crate) async fn get_paste_data(
         recipient_envelope = Some(
             state
                 .db
-                .get_recipient_envelope(&id)
+                .get_recipient_envelope(&paste.uid)
                 .await
                 .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
         );
+        None
+    } else if let Some(token) = headers.get(mitsuzo_types::DOWNLOAD_TOKEN_HEADER) {
+        if range.is_none() {
+            return Err(ApiError::Status(StatusCode::BAD_REQUEST));
+        }
+        let token = token.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Some(
+            state
+                .downloads
+                .password_binding(&paste.uid, token)
+                .await
+                .ok_or(StatusCode::UNAUTHORIZED)?,
+        )
     } else {
-        verify_password(&state, &id, &headers, &client_ip.0).await?;
-    }
+        issue_grant = true;
+        Some(sha256(
+            &authenticate_password(&state, &paste, &headers, &client_ip.0).await?,
+        ))
+    };
 
     let nonce = state
         .db
-        .get_nonce(&id)
+        .get_nonce(&paste.uid)
         .await
         .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
     let xchacha_nonce: Option<[u8; 24]> = if nonce.len() == 24 {
@@ -1001,20 +1064,17 @@ pub(crate) async fn get_paste_data(
         return Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
-    let file_path = state
+    let content = state
         .db
-        .get_content_path(&id)
-        .await
-        .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
-    let file_meta = tokio::fs::metadata(&file_path)
-        .await
-        .map_err(|_| ApiError::Status(StatusCode::NOT_FOUND))?;
-    let file_len = file_meta.len();
+        .open_finalized_content(&paste.uid, password_binding)
+        .await?;
+    let file_len = content.len;
+    let file = content.file;
     state.db.increment_success().await;
 
-    let (try_count, ttl) = remaining_attempts(&state.db, &id).await;
+    let (try_count, ttl) = remaining_from_model(&paste);
     let frame_header = GetPasteHeader {
-        id: id.clone(),
+        id: paste.id.clone(),
         nonce: nonce_arr,
         data_type: meta.data_type.clone(),
         filename: meta.filename.clone(),
@@ -1033,13 +1093,13 @@ pub(crate) async fn get_paste_data(
             as u64,
         total_chunks: meta.total_chunks,
         allow_download: meta.allow_download,
-        key: state.db.get_key(&id).await,
+        key: content.key,
         try_count,
         ttl,
         burn_after_read: meta.burn_after_read,
         recipient: recipient_envelope,
     };
-    let xwing_ciphertext = state.db.get_xwing_ciphertext(&id).await;
+    let xwing_ciphertext = state.db.get_xwing_ciphertext(&paste.uid).await;
     let frame = if meta.blake3_integrity {
         frame_header.encode_blake3_frame(xwing_ciphertext, xchacha_nonce)
     } else if let Some(kem_ciphertext) = xwing_ciphertext {
@@ -1052,14 +1112,7 @@ pub(crate) async fn get_paste_data(
     };
     let frame_len = frame.len() as u64;
 
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_range);
-
     if let Some((start, end)) = range {
-        // Reject unsatisfiable ranges instead of letting `end - start + 1`
-        // underflow into a bogus Content-Length.
         if file_len == 0 || start >= file_len {
             return Err(ApiError::Status(StatusCode::RANGE_NOT_SATISFIABLE));
         }
@@ -1068,10 +1121,6 @@ pub(crate) async fn get_paste_data(
             return Err(ApiError::Status(StatusCode::RANGE_NOT_SATISFIABLE));
         }
         let len = end - start + 1;
-
-        let file = tokio::fs::File::open(&file_path)
-            .await
-            .map_err(|_| ApiError::Status(StatusCode::NOT_FOUND))?;
 
         let file_stream =
             stream::unfold((file, start, false), move |(mut f, pos, done)| async move {
@@ -1101,25 +1150,28 @@ pub(crate) async fn get_paste_data(
             });
 
         let frame_stream = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(frame)) });
-        // Content-Length includes the metadata frame prefix; Content-Range
-        // stays in ciphertext coordinates so range math is unchanged.
-        return Response::builder()
+        let mut response = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(
                 header::CONTENT_RANGE,
                 format!("bytes {}-{}/{}", start, end, file_len),
             )
-            .header(header::CONTENT_LENGTH, (frame_len + len).to_string())
+            .header(header::CONTENT_LENGTH, (frame_len + len).to_string());
+        if issue_grant
+            && let Some(binding) = password_binding
+            && let Some(token) = state.downloads.issue(&paste.uid, binding).await
+        {
+            response = response
+                .header(mitsuzo_types::DOWNLOAD_TOKEN_HEADER, token)
+                .header(header::CACHE_CONTROL, "no-store");
+        }
+        return response
             .body(Body::from_stream(frame_stream.chain(file_stream)))
             .map_err(|_| ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
-    let file = tokio::fs::File::open(&file_path)
-        .await
-        .map_err(|_| ApiError::Status(StatusCode::NOT_FOUND))?;
-
-    let file_stream = stream::unfold(file, |mut f| async {
+    let file_stream = stream::unfold(file.take(file_len), |mut f| async {
         let mut buf = vec![0u8; 65536];
         match f.read(&mut buf).await {
             Ok(0) => None,
@@ -1147,31 +1199,43 @@ pub(crate) async fn change_password(
     body: Bytes,
 ) -> Result<(), ApiError> {
     validate_id(&id)?;
-
     let ip = client_ip.0;
     if !state.limiter.check(&format!("passwd:{}", ip), 5, 60).await {
         return Err(ApiError::Status(StatusCode::TOO_MANY_REQUESTS));
     }
-
-    // Reject like get_salt once the try-count is exhausted.
-    if let Some(meta) = state.db.get_meta(&id).await
-        && meta.try_count == 0
-    {
+    let paste = state
+        .db
+        .resolve_paste(&id)
+        .await
+        .filter(crate::db::is_downloadable)
+        .ok_or(ApiError::Status(StatusCode::NOT_FOUND))?;
+    if paste.recipient_pub.is_some() || paste.try_count <= 0 {
         return Err(ApiError::Status(StatusCode::NOT_FOUND));
     }
 
-    // Verifies the OLD password hash; on failure decrements try_count and
-    // counts a failed request, same as the data endpoint.
-    verify_password(&state, &id, &headers, &ip).await?;
-
+    let old_hash = authenticate_password(&state, &paste, &headers, &ip).await?;
     let request: ChangePasswordRequest = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    state
+    match state
         .db
-        .set_password(&id, &request.salt, &request.password_hash, &request.key)
-        .await;
-    info!(id = %id, "paste password changed");
-    Ok(())
+        .change_password(
+            &paste.uid,
+            &old_hash,
+            &request.salt,
+            &request.password_hash,
+            &request.key,
+        )
+        .await
+    {
+        Ok(crate::db::ChangePasswordOutcome::Updated) => {
+            info!(id = %id, "paste password changed");
+            Ok(())
+        }
+        Ok(crate::db::ChangePasswordOutcome::Stale) => Err(ApiError::Status(StatusCode::CONFLICT)),
+        Ok(crate::db::ChangePasswordOutcome::NotFound) => {
+            Err(ApiError::Status(StatusCode::NOT_FOUND))
+        }
+        Err(_) => Err(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
 }
 
 fn parse_range(header: &str) -> Option<(u64, u64)> {
@@ -1193,27 +1257,40 @@ pub async fn burn_paste(
     body: Bytes,
 ) -> Result<(), StatusCode> {
     validate_id(&id)?;
-
     let ip = client_ip.0;
     if !state.limiter.check(&format!("burn:{}", ip), 5, 60).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-
-    let Some(stored_hash) = state.db.get_burn_receipt_hash(&id).await else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-
-    if !constant_time_eq(&body, &stored_hash) {
+    let paste = state
+        .db
+        .resolve_paste(&id)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !crate::db::is_downloadable(&paste) {
+        return Err(StatusCode::CONFLICT);
+    }
+    if !paste.burn_after_read
+        || paste.burn_receipt_hash.len() != 32
+        || paste.burn_receipt_hash.iter().all(|byte| *byte == 0)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !constant_time_eq(&body, &paste.burn_receipt_hash) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-
-    if !state.db.mark_burned(&id).await {
-        return Err(StatusCode::GONE);
+    match state
+        .db
+        .burn_paste(&paste.uid)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        crate::db::BurnOutcome::Burned => {
+            info!(id = %id, "paste burned after read");
+            Ok(())
+        }
+        crate::db::BurnOutcome::AlreadyGone => Err(StatusCode::GONE),
+        crate::db::BurnOutcome::NotFound => Err(StatusCode::NOT_FOUND),
     }
-
-    state.db.delete_paste(&id).await;
-    info!(id = %id, "paste burned after read");
-    Ok(())
 }
 
 /// Liveness probe: the process is up and serving.
@@ -1244,13 +1321,14 @@ pub async fn get_stats(State(state): State<AppState>) -> Result<Vec<u8>, StatusC
     }))
 }
 
-/// Register an X-Wing account. Its id is SHA-256 of its X-Wing public key; the
-/// X25519 key remains the account-authentication key during this transition.
+/// Register an X-Wing account. It stays pending (hidden from public lookup and
+/// recipient sends) until `POST /account/{kid}/xwing` proves possession of both
+/// the X25519 authentication key and the X-Wing private key.
 pub async fn register_account(
     State(state): State<AppState>,
     client_ip: ClientIp,
     body: Bytes,
-) -> Result<Vec<u8>, StatusCode> {
+) -> Result<(StatusCode, Vec<u8>), StatusCode> {
     let ip = client_ip.0;
     if !state.limiter.check(&format!("acct:{}", ip), 10, 60).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -1263,7 +1341,9 @@ pub async fn register_account(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-
+    if request.pubkey == [0u8; 32] {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if request.xwing_pubkey.len() != XWING_PUBLIC_KEY_SIZE
         || XWingKeyEncapsulation::validate_public_key(&request.xwing_pubkey).is_err()
     {
@@ -1272,15 +1352,6 @@ pub async fn register_account(
     let computed_kid = kid_from_xwing_pubkey(&request.xwing_pubkey);
     if !constant_time_eq(&computed_kid, &request.kid) {
         return Err(StatusCode::BAD_REQUEST);
-    }
-
-    if let Some(existing) = state.db.get_account_by_kid(&request.kid).await {
-        // Same key re-registered (e.g. restoring from a seed on another
-        // machine): idempotent, return the existing profile unchanged.
-        if constant_time_eq(&existing.pubkey, &request.pubkey) {
-            return Ok(encode(&account_profile(&existing)));
-        }
-        return Err(StatusCode::CONFLICT);
     }
 
     let created_at = std::time::SystemTime::now()
@@ -1294,9 +1365,20 @@ pub async fn register_account(
         created_at,
         xwing_pubkey: Some(request.xwing_pubkey),
     };
-    state.db.put_account(&record).await;
-    info!(kid = %to_hex(&record.kid), "account registered");
-    Ok(encode(&account_profile(&record)))
+    match state
+        .db
+        .register_pending_account(&record)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        crate::db::RegistrationOutcome::Pending(record) => {
+            Ok((StatusCode::ACCEPTED, encode(&account_profile(&record))))
+        }
+        crate::db::RegistrationOutcome::Existing(existing) => {
+            Ok((StatusCode::OK, encode(&account_profile(&existing))))
+        }
+        crate::db::RegistrationOutcome::Conflict => Err(StatusCode::CONFLICT),
+    }
 }
 
 /// Public account profile. Accepts the full 32-byte kid or the 20-byte prefix.
@@ -1325,80 +1407,183 @@ pub async fn get_account_xwing_key(
     Ok(encode(&AccountXWingKeyResponse { public_key }))
 }
 
-/// Confirm the registered X-Wing key after proving control of the account's X25519 key.
-/// The key cannot be rotated in place because it defines the account id.
-pub async fn set_account_xwing_key(
+/// Legacy confirmation is available for existing verified accounts.
+pub async fn confirm_account_xwing_key(
     State(state): State<AppState>,
     client_ip: ClientIp,
     Path(kid_str): Path<String>,
     body: Bytes,
 ) -> Result<Vec<u8>, StatusCode> {
-    let ip = client_ip.0;
-    if !state.limiter.check(&format!("xwing:{}", ip), 20, 60).await {
+    if !state
+        .limiter
+        .check(&format!("xwing:{}", client_ip.0), 20, 60)
+        .await
+    {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let Some(record) = resolve_account(&state.db, &kid_str).await? else {
-        return Err(StatusCode::NOT_FOUND);
-    };
+    let record = resolve_account(&state.db, &kid_str)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
     let request: AccountXWingKeyRequest = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if request.public_key.len() != XWING_PUBLIC_KEY_SIZE {
+    if record.xwing_pubkey.as_deref() != Some(&request.public_key)
+        || kid_from_xwing_pubkey(&request.public_key) != record.kid
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let challenge_key = format!("acct:{}", to_hex(&record.kid));
     if !state
         .challenges
-        .verify_and_consume(&challenge_key, &request.challenge_response)
+        .verify_and_consume(
+            &format!("acct:{}", to_hex(&record.kid)),
+            &request.challenge_response,
+        )
         .await
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    XWingKeyEncapsulation::validate_public_key(&request.public_key)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if kid_from_xwing_pubkey(&request.public_key) != record.kid {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if record.xwing_pubkey.as_deref() != Some(request.public_key.as_slice()) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     Ok(encode(&AccountXWingKeyResponse {
-        public_key: record.xwing_pubkey.unwrap_or_default(),
+        public_key: request.public_key,
     }))
 }
 
-/// Issue a single-use login challenge sealed to the account's public key.
+fn registration_challenge_key(kid: &[u8; 32], revision: i64) -> String {
+    format!("acct-registration:{}:{revision}", to_hex(kid))
+}
+
+/// Complete registration within the same key revision that issued the proof.
+pub async fn verify_account_registration(
+    State(state): State<AppState>,
+    client_ip: ClientIp,
+    Path(kid_str): Path<String>,
+    body: Bytes,
+) -> Result<Vec<u8>, StatusCode> {
+    if !state
+        .limiter
+        .check(&format!("xwing:{}", client_ip.0), 20, 60)
+        .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (record, revision) = resolve_account_any(&state.db, &kid_str)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let request: AccountRegistrationProof = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if record.xwing_pubkey.as_deref() != Some(&request.public_key)
+        || kid_from_xwing_pubkey(&request.public_key) != record.kid
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !state
+        .challenges
+        .verify_and_consume_with_xwing(
+            &registration_challenge_key(&record.kid, revision),
+            &request.challenge_response,
+            &request.xwing_response,
+        )
+        .await
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !state
+        .db
+        .verify_account(&record.kid, &record.pubkey, &request.public_key, revision)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(encode(&AccountXWingKeyResponse {
+        public_key: request.public_key,
+    }))
+}
+
+fn seal_account_challenge(
+    public_key: &[u8; 32],
+) -> Result<(ChallengeResponse, [u8; 32], [u8; 32]), StatusCode> {
+    let (private, ephemeral_pub) =
+        generate_x25519_keypair().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (nonce, sealed) = seal_challenge(&private, public_key, &secret)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        ChallengeResponse {
+            ephemeral_pub,
+            nonce,
+            sealed,
+        },
+        private,
+        secret,
+    ))
+}
+
+pub async fn get_account_registration_challenge(
+    State(state): State<AppState>,
+    client_ip: ClientIp,
+    Path(kid_str): Path<String>,
+) -> Result<Vec<u8>, StatusCode> {
+    if !state
+        .limiter
+        .check(&format!("challenge:{}", client_ip.0), 30, 60)
+        .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (record, revision) = resolve_account_any(&state.db, &kid_str)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let public_key = record
+        .xwing_pubkey
+        .as_deref()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kid_from_xwing_pubkey(public_key) != record.kid {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let (challenge, private, secret) = seal_account_challenge(&record.pubkey)?;
+    let (expected, xwing_ciphertext) = XWingKeyEncapsulation::encapsulate(public_key)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !state
+        .challenges
+        .insert_with_xwing(
+            registration_challenge_key(&record.kid, revision),
+            private,
+            secret,
+            expected,
+        )
+        .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    Ok(encode(&AccountRegistrationChallenge {
+        challenge,
+        xwing_ciphertext,
+    }))
+}
+
+/// Issue a single-use login challenge for a verified account.
 pub async fn get_account_challenge(
     State(state): State<AppState>,
     client_ip: ClientIp,
     Path(kid_str): Path<String>,
 ) -> Result<Vec<u8>, StatusCode> {
-    let ip = client_ip.0;
     if !state
         .limiter
-        .check(&format!("challenge:{}", ip), 30, 60)
+        .check(&format!("challenge:{}", client_ip.0), 30, 60)
         .await
     {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-
-    let Some(record) = resolve_account(&state.db, &kid_str).await? else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    let (eph_priv, eph_pub) =
-        generate_x25519_keypair().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (nonce, sealed) = seal_challenge(&eph_priv, &record.pubkey, &secret)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    state
+    let record = resolve_account(&state.db, &kid_str)
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (challenge, private, secret) = seal_account_challenge(&record.pubkey)?;
+    if !state
         .challenges
-        .insert(format!("acct:{}", to_hex(&record.kid)), eph_priv, secret)
-        .await;
-    Ok(encode(&ChallengeResponse {
-        ephemeral_pub: eph_pub,
-        nonce,
-        sealed,
-    }))
+        .insert(format!("acct:{}", to_hex(&record.kid)), private, secret)
+        .await
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    Ok(encode(&challenge))
 }
 
 /// Change the account display name. Proves ownership by solving the
@@ -1413,7 +1598,6 @@ pub async fn change_account_name(
     if !state.limiter.check(&format!("name:{}", ip), 20, 60).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-
     let Some(record) = resolve_account(&state.db, &kid_str).await? else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -1424,7 +1608,6 @@ pub async fn change_account_name(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-
     let challenge_key = format!("acct:{}", to_hex(&record.kid));
     if !state
         .challenges
@@ -1433,10 +1616,14 @@ pub async fn change_account_name(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-
-    let mut updated = record;
-    updated.name = request.name;
-    state.db.put_account(&updated).await;
+    let Some(updated) = state
+        .db
+        .rename_account(&record.kid, &request.name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
     info!(kid = %to_hex(&updated.kid), "account name changed");
     Ok(encode(&account_profile(&updated)))
 }
@@ -1508,5 +1695,161 @@ mod static_asset_tests {
             read_static("definitely-missing-static-file").unwrap_err(),
             StatusCode::NOT_FOUND
         );
+    }
+}
+
+#[cfg(test)]
+mod security_handler_tests {
+    use super::*;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request};
+    use mitsuzo_types::InitPasteResponse;
+    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering;
+    use tower::ServiceExt;
+
+    fn password_header() -> CreatePasteHeader {
+        CreatePasteHeader {
+            nonce: [1; 12],
+            salt: Some([9; 16]),
+            password_hash: Some([7; 32]),
+            key: Some(mitsuzo_types::KeyEnvelope {
+                wrap_nonce: [2; 12],
+                wrapped_key: [3; 48],
+            }),
+            try_count: Some(5),
+            ttl_seconds: Some(3600),
+            data_type: mitsuzo_types::DataType::Text,
+            filename: None,
+            content_type: None,
+            total_chunks: 1,
+            allow_download: true,
+            burn_after_read: false,
+            burn_receipt_hash: [4; 32],
+            recipient: None,
+            recipient_pub: None,
+        }
+    }
+
+    fn request(
+        method: Method,
+        uri: &str,
+        peer: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::from(body)).expect("request");
+        req.extensions_mut().insert(ConnectInfo(
+            format!("{peer}:12345").parse::<SocketAddr>().expect("peer"),
+        ));
+        req
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn password_change_storage_failure_returns_500_and_keeps_old_password() {
+        let dir =
+            std::env::temp_dir().join(format!("mitsuzo-handler-pwd-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::db::DataStore::open(&dir).await.expect("open");
+        let config = crate::RuntimeConfig {
+            demo_mode: false,
+            max_ttl_seconds: 43200,
+            max_file_size: 64 * 1024 * 1024,
+            trust_proxy: false,
+            allowed_origins: vec![],
+        };
+        let router = crate::routes::api_router(AppState::new(
+            db,
+            crate::rate_limit::RateLimiter::new(),
+            config,
+        ));
+        let peer = "203.0.113.70";
+        let init_response = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/paste",
+                peer,
+                &[],
+                encode(&password_header()),
+            ))
+            .await
+            .expect("init");
+        assert_eq!(init_response.status(), StatusCode::OK);
+        let init: InitPasteResponse =
+            bitcode::decode(&body_bytes(init_response).await).expect("init decode");
+        let token = general_purpose::STANDARD.encode(init.upload_token);
+        let upload = router
+            .clone()
+            .oneshot(request(
+                Method::PUT,
+                &format!("/paste/{}/chunk/0", init.id),
+                peer,
+                &[("x-upload-token", token.as_str())],
+                vec![0u8; 32],
+            ))
+            .await
+            .expect("upload");
+        assert_eq!(upload.status(), StatusCode::OK);
+        let complete = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/paste/{}/complete", init.id),
+                peer,
+                &[("x-upload-token", token.as_str())],
+                vec![],
+            ))
+            .await
+            .expect("complete");
+        assert_eq!(complete.status(), StatusCode::OK);
+
+        let old_hash = general_purpose::STANDARD.encode([7u8; 32]);
+        let change_body = encode(&ChangePasswordRequest {
+            salt: [11; 16],
+            password_hash: [12; 32],
+            key: mitsuzo_types::KeyEnvelope {
+                wrap_nonce: [13; 12],
+                wrapped_key: [14; 48],
+            },
+        });
+        crate::db::FORCE_CREDENTIAL_UPDATE_FAILURE.store(true, Ordering::SeqCst);
+        let change = router
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/paste/{}/password", init.id),
+                peer,
+                &[("x-password-hash", old_hash.as_str())],
+                change_body,
+            ))
+            .await
+            .expect("change");
+        crate::db::FORCE_CREDENTIAL_UPDATE_FAILURE.store(false, Ordering::SeqCst);
+        assert_eq!(change.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let fetch = router
+            .oneshot(request(
+                Method::GET,
+                &format!("/paste/{}/data", init.id),
+                peer,
+                &[("x-password-hash", old_hash.as_str())],
+                vec![],
+            ))
+            .await
+            .expect("fetch");
+        assert_eq!(fetch.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

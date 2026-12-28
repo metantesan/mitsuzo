@@ -24,7 +24,8 @@ pub use xchacha::{
 };
 pub use xwing::{
     KeyEncapsulation, XWING_CIPHERTEXT_SIZE, XWING_PUBLIC_KEY_SIZE, XWingAccountKeyEncapsulation,
-    XWingKeyEncapsulation, derive_legacy_xwing_public_key, derive_xwing_account_public_key,
+    XWingKeyEncapsulation, decapsulate_xwing_account, derive_legacy_xwing_public_key,
+    derive_xwing_account_public_key,
 };
 pub use xwing_recipient::{
     XWingContentKeyEnvelope, open_content_key_for_legacy_xwing, open_content_key_for_xwing_account,

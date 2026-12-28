@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.15.10"
+version = "0.15.11"
 license = "BSD-3-Clause"
 authors = ["hikari <me@metantesan.com>"]
 edition = "2024"
@@ -78,6 +78,7 @@ bip39 = { version = "3", default-features = false, features = ["std"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 include_dir = "0.7.4"
 mime_guess = "2"
+uuid = { version = "1", features = ["v7"] }
 
 [profile.release]
 opt-level = "z"
@@ -86,6 +87,11 @@ codegen-units = 1
 debug = 0
 strip = "symbols"
 panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+# Dioxus strips the executable before running wasm-bindgen. Keep its metadata.
+strip = "debuginfo"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

@@ -37,6 +37,7 @@ mitsuzo-migration = { path = "../migration" }
 sea-orm-migration.workspace = true
 include_dir = { workspace = true, optional = true }
 mime_guess.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

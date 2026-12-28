@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Client identity resolved for rate limiting, available as a handler extractor.
 pub struct ClientIp(pub String);
@@ -33,14 +33,17 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-/// Pick the rate-limit identity: the leftmost (client) forwarded address when
-/// the deployment trusts a proxy, otherwise the socket peer address.
+/// Pick the rate-limit identity when a trusted reverse proxy is configured.
+/// The rightmost valid entry in `X-Forwarded-For` is the address appended by
+/// the immediate trusted proxy; leftmost entries are client-controlled unless
+/// the proxy explicitly overwrites the header. Malformed header values are
+/// ignored rather than being trusted as arbitrary rate-limit keys.
 fn resolve_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
     if trust_proxy {
-        if let Some(ip) = forwarded_header(headers, "X-Forwarded-For") {
+        if let Some(ip) = forwarded_header(headers, "X-Forwarded-For", true) {
             return ip;
         }
-        if let Some(ip) = forwarded_header(headers, "X-Real-IP") {
+        if let Some(ip) = forwarded_header(headers, "X-Real-IP", false) {
             return ip;
         }
     }
@@ -50,11 +53,14 @@ fn resolve_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy:
     }
 }
 
-fn forwarded_header(headers: &HeaderMap, name: &str) -> Option<String> {
+fn forwarded_header(headers: &HeaderMap, name: &str, comma_separated: bool) -> Option<String> {
     let value = headers.get(name)?.to_str().ok()?;
-    // X-Forwarded-For is a comma-separated chain; the client is leftmost.
-    let first = value.split(',').next()?.trim();
-    (!first.is_empty()).then(|| first.to_string())
+    let candidate = if comma_separated {
+        value.rsplit(',').next()?.trim()
+    } else {
+        value.trim()
+    };
+    candidate.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 #[cfg(test)]
@@ -83,10 +89,19 @@ mod tests {
     }
 
     #[test]
-    fn trusted_uses_leftmost_forwarded_address() {
+    fn trusted_uses_rightmost_forwarded_address() {
         let peer: SocketAddr = "10.0.0.1:5555".parse().unwrap();
-        let headers = headers_with("X-Forwarded-For", "1.2.3.4, 10.0.0.1");
-        assert_eq!(resolve_client_ip(&headers, Some(peer), true), "1.2.3.4");
+        let headers = headers_with("X-Forwarded-For", "1.2.3.4, 10.0.0.2");
+        assert_eq!(resolve_client_ip(&headers, Some(peer), true), "10.0.0.2");
+    }
+
+    #[test]
+    fn trusted_rejects_malformed_forwarded_addresses() {
+        let peer: SocketAddr = "203.0.113.9:5555".parse().unwrap();
+        let headers = headers_with("X-Forwarded-For", "1.2.3.4, not-an-ip");
+        assert_eq!(resolve_client_ip(&headers, Some(peer), true), "203.0.113.9");
+        let headers = headers_with("X-Real-IP", "not-an-ip");
+        assert_eq!(resolve_client_ip(&headers, Some(peer), true), "203.0.113.9");
     }
 
     #[test]
@@ -99,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_uses_x_real_ip_when_xff_missing() {
+    fn trusted_uses_valid_x_real_ip_when_xff_missing() {
         let headers = headers_with("X-Real-IP", "198.51.100.7");
         assert_eq!(resolve_client_ip(&headers, None, true), "198.51.100.7");
     }

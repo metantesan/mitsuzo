@@ -14,6 +14,24 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.15.11",
+            date: "2026-12-28",
+            items_en: vec![
+                "Existing X-Wing accounts need to verify both keys once on the upgraded server. Open the inbox in the updated web app or run `mitsuzo account login` with the updated CLI. The v0.15.10 CLI can sign in again after that verification.",
+                "The updated clients can register X-Wing accounts on v0.15.10 servers.",
+                "The password guess limit counts failed checks. The v0.15.10 CLI can download the same paste repeatedly, and the updated CLI uses short-lived tokens for range requests.",
+                "New pastes become downloadable when the upload finishes. Back up the database directory before upgrading. The migration preserves existing paste links and moves stored files to internal UUIDs.",
+                "The CLI requires a new output file and saves plaintext before requesting burn-after-read deletion.",
+            ],
+            items_fa: vec![
+                "حساب‌های موجود X-Wing باید مالکیت هر دو کلید را یک‌بار در سرور به‌روزشده تأیید کنند. صندوق ورودی را در نسخهٔ جدید برنامهٔ وب باز کنید یا با نسخهٔ جدید CLI دستور `mitsuzo account login` را اجرا کنید. پس از تأیید، ورود با نسخهٔ v0.15.10 ابزار خط فرمان دوباره ممکن است.",
+                "نسخه‌های جدید برنامهٔ وب و ابزار خط فرمان می‌توانند حساب X-Wing را در سرورهای v0.15.10 ثبت کنند.",
+                "محدودیت حدس رمز عبور فقط تلاش‌های ناموفق را می‌شمارد. نسخهٔ v0.15.10 ابزار خط فرمان می‌تواند یک Paste را چند بار دریافت کند و نسخهٔ جدید برای درخواست‌های محدوده‌ای از توکن‌های کوتاه‌عمر استفاده می‌کند.",
+                "دریافت Pasteهای جدید پس از پایان بارگذاری ممکن است. پیش از به‌روزرسانی، از پوشهٔ پایگاه داده نسخهٔ پشتیبان بگیرید. مهاجرت پیوندهای موجود را حفظ می‌کند و فایل‌ها را به شناسه‌های داخلی UUID منتقل می‌کند.",
+                "ابزار خط فرمان برای ذخیره به یک فایل خروجی جدید نیاز دارد و پیش از درخواست حذف پس از خواندن، متن رمزگشایی‌شده را ذخیره می‌کند.",
+            ],
+        },
+        Change {
             version: "v0.15.10",
             date: "2026-12-27",
             items_en: vec![

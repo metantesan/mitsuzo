@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+/// Header carrying a short-lived password download credential for range requests.
+pub const DOWNLOAD_TOKEN_HEADER: &str = "x-download-token";
 pub const CHUNK_SIZE: usize = 65536;
 pub const UPLOAD_CHUNK_SIZE: usize = 16_777_216;
 pub const MAX_PASTE_SIZE: usize = 1_073_741_824;
@@ -489,6 +491,20 @@ pub struct ChallengeResponse {
     pub nonce: [u8; 12],
     #[serde(with = "serde_bytes_48")]
     pub sealed: [u8; 48],
+}
+
+/// Challenge for registration with proof of both account keys.
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct AccountRegistrationChallenge {
+    pub challenge: ChallengeResponse,
+    pub xwing_ciphertext: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct AccountRegistrationProof {
+    pub public_key: Vec<u8>,
+    pub challenge_response: [u8; 32],
+    pub xwing_response: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]

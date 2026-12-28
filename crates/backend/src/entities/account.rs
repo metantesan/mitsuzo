@@ -9,6 +9,8 @@ pub struct Model {
     pub name: String,
     pub created_at: i64,
     pub xwing_pubkey: Option<Vec<u8>>,
+    pub verified: bool,
+    pub revision: i64,
 }
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {}

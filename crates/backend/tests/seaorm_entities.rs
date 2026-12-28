@@ -34,6 +34,8 @@ async fn normalized_entities_round_trip() {
         name: Set("alice".to_owned()),
         created_at: Set(123),
         xwing_pubkey: Set(None),
+        verified: Set(true),
+        revision: Set(0),
     }
     .insert(&db)
     .await
@@ -41,7 +43,8 @@ async fn normalized_entities_round_trip() {
 
     paste::ActiveModel {
         version: Set(paste::PasteVersion::Argon2idHkdfSha256ChaCha20Poly1305),
-        id: Set("paste-1".to_owned()),
+        uid: Set("uid-paste-1".to_owned()),
+        id: Set("123456".to_owned()),
         try_count: Set(3),
         expiration_timestamp: Set(0),
         data_type: Set(encode(&DataType::Text)),
@@ -56,13 +59,16 @@ async fn normalized_entities_round_trip() {
         burn_receipt_hash: Set(vec![0; 32]),
         upload_token_hash: Set(None),
         burned: Set(false),
+        state: Set(paste::PasteState::Finalized),
+        storage_reconciled: Set(true),
+        content_nonce: Set(None),
     }
     .insert(&db)
     .await
     .unwrap();
 
     credential::ActiveModel {
-        paste_id: Set("paste-1".to_owned()),
+        paste_uid: Set("uid-paste-1".to_owned()),
         salt: Set(Some(vec![1; 16])),
         password_hash: Set(Some(vec![2; 32])),
         wrap_nonce: Set(None),
@@ -72,8 +78,9 @@ async fn normalized_entities_round_trip() {
     .await
     .unwrap();
     chunk::ActiveModel {
-        paste_id: Set("paste-1".to_owned()),
+        paste_uid: Set("uid-paste-1".to_owned()),
         chunk_index: Set(0),
+        chunk_len: Set(Some(32)),
     }
     .insert(&db)
     .await
@@ -85,7 +92,7 @@ async fn normalized_entities_round_trip() {
         .unwrap()
         .unwrap();
     assert_eq!(account.name, "alice");
-    let paste = paste::Entity::find_by_id("paste-1".to_owned())
+    let paste = paste::Entity::find_by_id("123456".to_owned())
         .one(&db)
         .await
         .unwrap()
@@ -144,7 +151,8 @@ async fn recipient_entities_store_normalized_inbox_data() {
     let db = test_database().await;
     paste::ActiveModel {
         version: Set(paste::PasteVersion::X25519HkdfSha256ChaCha20Poly1305),
-        id: Set("recipient-paste".to_owned()),
+        uid: Set("uid-recipient-paste".to_owned()),
+        id: Set("654321".to_owned()),
         try_count: Set(0),
         expiration_timestamp: Set(0),
         data_type: Set(encode(&DataType::Text)),
@@ -159,12 +167,15 @@ async fn recipient_entities_store_normalized_inbox_data() {
         burn_receipt_hash: Set(vec![0; 32]),
         upload_token_hash: Set(None),
         burned: Set(false),
+        state: Set(paste::PasteState::Finalized),
+        storage_reconciled: Set(true),
+        content_nonce: Set(None),
     }
     .insert(&db)
     .await
     .unwrap();
     recipient::ActiveModel {
-        paste_id: Set("recipient-paste".to_owned()),
+        paste_uid: Set("uid-recipient-paste".to_owned()),
         recipient_kid: Set(vec![4; 32]),
         ephemeral_pub: Set(vec![5; 32]),
         nonce: Set(vec![6; 12]),
@@ -182,7 +193,7 @@ async fn recipient_entities_store_normalized_inbox_data() {
     };
     recipient_inbox::ActiveModel {
         recipient_kid: Set(vec![4; 32]),
-        paste_id: Set("recipient-paste".to_owned()),
+        paste_uid: Set("uid-recipient-paste".to_owned()),
         listing: Set(encode(&listing)),
     }
     .insert(&db)

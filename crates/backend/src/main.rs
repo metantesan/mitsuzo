@@ -3,6 +3,7 @@ use backend::RuntimeConfig;
 use backend::db::DataStore;
 use backend::rate_limit::RateLimiter;
 use backend::routes::app_router;
+use std::future::IntoFuture;
 use std::time::Duration;
 use tracing::info;
 
@@ -40,15 +41,35 @@ async fn main() -> eyre::Result<()> {
         .map_err(|e| eyre::eyre!("Failed to bind to port {}: {}", port, e))?;
     info!("listening on {}", listener.local_addr()?);
 
-    // Graceful shutdown lets in-flight requests finish and the shutdown code
-    // below flush the database before the process exits on SIGINT/SIGTERM.
-    axum::serve(
+    // Graceful shutdown lets in-flight requests finish, with a bounded wait
+    // so a stuck keep-alive cannot prevent stopping. Avoid std::process::exit()
+    // so destructors and zeroization guards still run on the normal path.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|e| eyre::eyre!("Server error: {}", e))?;
+    .with_graceful_shutdown(async move {
+        let _ = shutdown_rx.await;
+    });
+    let mut server = Box::pin(server.into_future());
+    tokio::select! {
+        result = &mut server => {
+            result.map_err(|e| eyre::eyre!("Server error: {}", e))?;
+        }
+        _ = shutdown_signal() => {
+            info!("shutdown signal received");
+            let _ = shutdown_tx.send(());
+            match tokio::time::timeout(Duration::from_secs(8), &mut server).await {
+                Ok(result) => {
+                    result.map_err(|e| eyre::eyre!("Server error: {}", e))?;
+                }
+                Err(_) => {
+                    tracing::warn!("graceful shutdown timed out; dropping connections");
+                }
+            }
+        }
+    }
 
     info!("server stopped, flushing database");
     cleanup_handle.abort();
@@ -84,15 +105,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    info!("shutdown signal received");
-
-    // Give in-flight requests a short grace window, then exit unconditionally
-    // so the process always stops (even if a connection never drains).
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        tracing::warn!("graceful shutdown timed out; forcing exit");
-        std::process::exit(0);
-    });
 }
 
 async fn cleanup_task(db: DataStore) {

@@ -1,5 +1,6 @@
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "debuginfo=0", "-C", "strip=symbols"]
+# Keep wasm-bindgen's metadata until the Dioxus bundling step consumes it.
+rustflags = ["-C", "debuginfo=0", "-C", "strip=none"]
 
 [alias]
 cov = "llvm-cov --workspace --exclude mitsuzo-frontend --exclude mitsuzo-migration --exclude cli"

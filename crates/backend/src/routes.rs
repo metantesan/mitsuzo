@@ -21,6 +21,7 @@ fn allowed_headers() -> Vec<HeaderName> {
         HeaderName::from_static("x-password-hash"),
         HeaderName::from_static("x-account-proof"),
         HeaderName::from_static("x-upload-token"),
+        HeaderName::from_static(mitsuzo_types::DOWNLOAD_TOKEN_HEADER),
     ]
 }
 
@@ -40,6 +41,9 @@ fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
             .allow_origin(AllowOrigin::list(origins))
             .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
             .allow_headers(allowed_headers())
+            .expose_headers([HeaderName::from_static(
+                mitsuzo_types::DOWNLOAD_TOKEN_HEADER,
+            )])
             .allow_credentials(true),
     )
 }
@@ -68,11 +72,16 @@ pub fn api_router(state: AppState) -> Router {
         .route("/account/{kid}", get(handlers::get_account))
         .route(
             "/account/{kid}/xwing",
-            get(handlers::get_account_xwing_key).post(handlers::set_account_xwing_key),
+            get(handlers::get_account_xwing_key).post(handlers::confirm_account_xwing_key),
         )
         .route(
             "/account/{kid}/challenge",
             get(handlers::get_account_challenge),
+        )
+        .route(
+            "/account/{kid}/registration",
+            get(handlers::get_account_registration_challenge)
+                .post(handlers::verify_account_registration),
         )
         .route("/account/{kid}/name", post(handlers::change_account_name))
         .route("/account/{kid}/inbox", get(handlers::get_account_inbox))

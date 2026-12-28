@@ -21,8 +21,8 @@ server stores ciphertext instead of your plaintext.
 
 When a password, `.env` file, recovery code, or private note needs to cross a
 boundary, chat history and ordinary pastebins leave too much behind. Mitsuzo
-encrypts locally, supports hybrid post-quantum recipient delivery, and lets
-the paste expire or burn after it is read.
+encrypts locally and supports hybrid post-quantum recipient delivery. You can
+set an expiry or have the client request deletion after decryption.
 
 No account is required for the basic flow. When you need a private deployment,
 run the same project yourself with Docker and keep the storage under your
@@ -74,7 +74,7 @@ protection for every feature or every key exchange in the application.
 - XChaCha20-Poly1305 content encryption by default; ChaCha20-Poly1305 is selectable
 - Argon2id password key derivation and envelope encryption for password pastes
 - Chunked encryption and upload for files up to 1 GiB
-- TTL expiry, try-count limits, and cryptographic burn-after-reading receipts
+- TTL expiry, try-count limits, and authenticated deletion receipts. Once a receipt is accepted, new downloads are blocked. Downloads already open may finish.
 - Zero-knowledge accounts derived from a BIP39 seed phrase, with X-Wing public keys defining new account IDs
 - Browser UI, Rust CLI, Docker image, browser encryption benchmark, and English/Persian localization
 - ETag revalidation for static assets, plus baseline browser security headers
