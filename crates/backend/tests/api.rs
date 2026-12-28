@@ -256,8 +256,8 @@ async fn cancelled_upload_requires_token_and_deletes_partial_paste() {
 
 #[tokio::test]
 async fn xchacha_password_paste_round_trip() {
-    use mitsuzo_types::{encode_xchacha_create, split_paste_frame_with_nonce};
     use mitsuzo_core::{decrypt_xchacha_chunk_into, encrypt_setup, encrypt_xchacha_chunk_into};
+    use mitsuzo_types::{encode_xchacha_create, split_paste_frame_with_nonce};
     let (state, dir) = test_state(false).await;
     let router = api_router(state);
     let peer = "203.0.113.42";
@@ -335,13 +335,13 @@ async fn xchacha_password_paste_round_trip() {
 
 #[tokio::test]
 async fn blake3_integrity_requires_and_validates_eof_commitment() {
-    use mitsuzo_types::{
-        Blake3CreatePasteRequest, blake3_metadata_binding, encode_blake3_create,
-        split_paste_frame_with_nonce,
-    };
     use mitsuzo_core::{
         Blake3CommitmentContext, ContentCipherKind, encrypt_blake3_commitment,
         encrypt_xchacha_chunk_into, verify_blake3_commitment,
+    };
+    use mitsuzo_types::{
+        Blake3CreatePasteRequest, blake3_metadata_binding, encode_blake3_create,
+        split_paste_frame_with_nonce,
     };
 
     let (state, dir) = test_state(false).await;
@@ -586,18 +586,18 @@ async fn rejects_new_x25519_only_recipient_pastes() {
 
 #[tokio::test]
 async fn xwing_recipient_paste_end_to_end_for_both_content_ciphers() {
-    use mitsuzo_types::{
-        AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
-        AccountXWingKeyRequest, AccountXWingKeyResponse, GetSaltResponse, InboxResponse,
-        PasteAuthMode, RecipientEnvelope, RegisterAccountRequest, XWingCreatePasteRequest,
-        encode_xwing_create, split_paste_frame_with_nonce,
-    };
     use mitsuzo_core::{
         XWING_CIPHERTEXT_SIZE, decapsulate_xwing_account, decrypt_chunk_into,
         decrypt_xchacha_chunk_into, derive_xwing_account_public_key, encrypt_chunk_into,
         encrypt_xchacha_chunk_into, generate_x25519_keypair, open_challenge,
         open_content_key_for_xwing_account, open_content_key_for_xwing_shared,
         seal_content_key_for_xwing,
+    };
+    use mitsuzo_types::{
+        AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+        AccountXWingKeyRequest, AccountXWingKeyResponse, GetSaltResponse, InboxResponse,
+        PasteAuthMode, RecipientEnvelope, RegisterAccountRequest, XWingCreatePasteRequest,
+        encode_xwing_create, split_paste_frame_with_nonce,
     };
 
     let (state, dir) = test_state(false).await;

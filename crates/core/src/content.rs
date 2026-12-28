@@ -374,3 +374,92 @@ pub fn decrypt_content(
     )?;
     Ok(output)
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct V2CommitmentContext<'a> {
+    pub paste_id: &'a str,
+    pub total_chunks: u32,
+    pub archive_len: u64,
+    pub manifest_hash: &'a [u8; 32],
+}
+
+/// Seal the v2 end-of-stream commitment. It authenticates the paste ID,
+/// archive length, manifest hash, and archive hash under the content key.
+pub fn encrypt_v2_commitment(
+    cipher: crate::ContentCipherKind,
+    key: &[u8; 32],
+    nonce: &[u8],
+    context: V2CommitmentContext<'_>,
+    archive_hash: &[u8; 32],
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
+    if context.total_chunks == 0
+        || context.paste_id.is_empty()
+        || context.paste_id.len() > u16::MAX as usize
+    {
+        return Err("Invalid v2 commitment context".to_string());
+    }
+    let mut commitment = Vec::with_capacity(88 + context.paste_id.len());
+    commitment.extend_from_slice(mitsuzo_types::V2_COMMITMENT_MAGIC);
+    commitment.extend_from_slice(&mitsuzo_types::PROTOCOL_VERSION_ENCRYPTED_BUNDLE.to_le_bytes());
+    commitment.extend_from_slice(&(context.paste_id.len() as u16).to_le_bytes());
+    commitment.extend_from_slice(context.paste_id.as_bytes());
+    commitment.extend_from_slice(&context.total_chunks.to_le_bytes());
+    commitment.extend_from_slice(&context.archive_len.to_le_bytes());
+    commitment.extend_from_slice(context.manifest_hash);
+    commitment.extend_from_slice(archive_hash);
+    let result = cipher.encrypt_chunk(key, nonce, context.total_chunks, &commitment, output);
+    commitment.zeroize();
+    result
+}
+
+/// Authenticate the v2 commitment chunk and return the committed archive hash.
+pub fn verify_v2_commitment(
+    cipher: crate::ContentCipherKind,
+    key: &[u8; 32],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    context: V2CommitmentContext<'_>,
+) -> Result<[u8; 32], String> {
+    if context.total_chunks == 0
+        || context.paste_id.is_empty()
+        || context.paste_id.len() > u16::MAX as usize
+    {
+        return Err("Invalid v2 commitment context".to_string());
+    }
+    let expected_cipher_len = mitsuzo_types::v2_commitment_ciphertext_len(context.paste_id.len());
+    if ciphertext.len() != expected_cipher_len {
+        return Err("Malformed v2 commitment length".to_string());
+    }
+    let mut opened = Vec::new();
+    cipher.decrypt_chunk(key, nonce, context.total_chunks, ciphertext, &mut opened)?;
+    let expected_len = 88 + context.paste_id.len();
+    if opened.len() != expected_len {
+        opened.zeroize();
+        return Err("Malformed v2 commitment".to_string());
+    }
+    let id_offset = 12usize;
+    let id_end = id_offset + context.paste_id.len();
+    let valid = &opened[..8] == mitsuzo_types::V2_COMMITMENT_MAGIC
+        && u16::from_le_bytes([opened[8], opened[9]])
+            == mitsuzo_types::PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+        && u16::from_le_bytes([opened[10], opened[11]]) as usize == context.paste_id.len()
+        && &opened[id_offset..id_end] == context.paste_id.as_bytes()
+        && u32::from_le_bytes(opened[id_end..id_end + 4].try_into().expect("fixed slice"))
+            == context.total_chunks
+        && u64::from_le_bytes(
+            opened[id_end + 4..id_end + 12]
+                .try_into()
+                .expect("fixed slice"),
+        ) == context.archive_len
+        && &opened[id_end + 12..id_end + 44] == context.manifest_hash;
+    let archive_hash: [u8; 32] = opened[id_end + 44..id_end + 76]
+        .try_into()
+        .expect("fixed slice");
+    opened.zeroize();
+    if valid {
+        Ok(archive_hash)
+    } else {
+        Err("V2 commitment does not match this paste".to_string())
+    }
+}

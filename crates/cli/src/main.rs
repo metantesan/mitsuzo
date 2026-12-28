@@ -2,15 +2,6 @@ use base64::Engine;
 use bip39::Mnemonic;
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
-use mitsuzo_types::{
-    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
-    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN,
-    Blake3CreatePasteRequest, CHUNK_SIZE, ChallengeResponse, ChangePasswordRequest,
-    ChunkInfoResponse, CreatePasteHeader, DataType, GetSaltResponse, InitPasteResponse,
-    KeyEnvelope, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
-    RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding, encode_blake3_create,
-    split_paste_frame_with_nonce,
-};
 use mitsuzo_core::{
     Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, account_id_matches_query,
     compute_burn_receipt, compute_password_hash, decapsulate_xwing_account, derive_account_scalar,
@@ -19,6 +10,15 @@ use mitsuzo_core::{
     kid_from_xwing_pubkey, lock_account_key, open_challenge, open_content_key_for_legacy_xwing,
     open_content_key_for_recipient, open_content_key_for_xwing_account, pubkey_from_scalar,
     seal_content_key_for_xwing, unlock_account_key, unwrap_content_key, verify_blake3_commitment,
+};
+use mitsuzo_types::{
+    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN,
+    Blake3CreatePasteRequest, CHUNK_SIZE, ChallengeResponse, ChangePasswordRequest,
+    ChunkInfoResponse, CreatePasteHeader, DataType, GetSaltResponse, InitPasteResponse,
+    KeyEnvelope, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge, RecipientEnvelope,
+    RegisterAccountRequest, UPLOAD_CHUNK_SIZE, blake3_metadata_binding, encode_blake3_create,
+    split_paste_frame_with_nonce,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};

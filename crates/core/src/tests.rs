@@ -548,3 +548,123 @@ fn blake3_integrity_round_trips_empty_single_and_multichunk_content() {
         }
     }
 }
+
+#[test]
+fn encrypted_metadata_round_trips_and_authenticates() {
+    let content_key = generate_content_key().unwrap();
+    let other_key = generate_content_key().unwrap();
+    let plaintext = br#"{"path":"nested/secret.txt","content_type":"text/plain"}"#;
+    let sealed = encrypt_metadata(&content_key, plaintext).unwrap();
+    assert!(&sealed[..8] == mitsuzo_types::ENCRYPTED_METADATA_MAGIC);
+    assert!(
+        !sealed
+            .windows(plaintext.len())
+            .any(|window| window == plaintext)
+    );
+    assert_eq!(decrypt_metadata(&content_key, &sealed).unwrap(), plaintext);
+
+    assert!(decrypt_metadata(&other_key, &sealed).is_err());
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(decrypt_metadata(&content_key, &tampered).is_err());
+    let mut wrong_version = sealed.clone();
+    wrong_version[8] = 3;
+    assert!(decrypt_metadata(&content_key, &wrong_version).is_err());
+    for truncated in [&sealed[..7], &sealed[..30], &sealed[..sealed.len() - 1]] {
+        assert!(decrypt_metadata(&content_key, truncated).is_err());
+    }
+    // Metadata key is domain separated from the content key itself.
+    assert_ne!(derive_metadata_key(&content_key), content_key);
+}
+
+#[test]
+fn v2_commitment_binds_archive_manifest_id_and_length() {
+    for cipher in [
+        ContentCipherKind::ChaCha20Poly1305,
+        ContentCipherKind::XChaCha20Poly1305,
+    ] {
+        let key = [55u8; 32];
+        let nonce_bytes = [if cipher == ContentCipherKind::ChaCha20Poly1305 {
+            61
+        } else {
+            62
+        }; 24];
+        let nonce = &nonce_bytes[..cipher.nonce_len()];
+        let manifest_hash = blake3_digest(b"encrypted manifest bytes").unwrap();
+        let archive_hash = blake3_digest(b"compressed solid blocks").unwrap();
+        let context = V2CommitmentContext {
+            paste_id: "123456",
+            total_chunks: 7,
+            archive_len: 409_601,
+            manifest_hash: &manifest_hash,
+        };
+        let mut commitment = Vec::new();
+        encrypt_v2_commitment(cipher, &key, nonce, context, &archive_hash, &mut commitment)
+            .unwrap();
+        assert_eq!(
+            commitment.len(),
+            mitsuzo_types::v2_commitment_ciphertext_len(6)
+        );
+        assert_eq!(
+            verify_v2_commitment(cipher, &key, nonce, &commitment, context).unwrap(),
+            archive_hash
+        );
+        assert!(
+            verify_v2_commitment(
+                cipher,
+                &key,
+                nonce,
+                &commitment,
+                V2CommitmentContext {
+                    paste_id: "654321",
+                    ..context
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            verify_v2_commitment(
+                cipher,
+                &key,
+                nonce,
+                &commitment,
+                V2CommitmentContext {
+                    total_chunks: 8,
+                    ..context
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            verify_v2_commitment(
+                cipher,
+                &key,
+                nonce,
+                &commitment,
+                V2CommitmentContext {
+                    archive_len: 409_602,
+                    ..context
+                }
+            )
+            .is_err()
+        );
+        let other_manifest = blake3_digest(b"changed manifest").unwrap();
+        assert!(
+            verify_v2_commitment(
+                cipher,
+                &key,
+                nonce,
+                &commitment,
+                V2CommitmentContext {
+                    manifest_hash: &other_manifest,
+                    ..context
+                }
+            )
+            .is_err()
+        );
+        let mut tampered = commitment.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(verify_v2_commitment(cipher, &key, nonce, &tampered, context).is_err());
+        assert!(verify_v2_commitment(cipher, &key, nonce, &commitment[..10], context).is_err());
+    }
+}

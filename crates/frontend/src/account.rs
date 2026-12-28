@@ -6,15 +6,15 @@ use base64::{Engine as _, engine::general_purpose};
 use bip39::Mnemonic;
 use dioxus::prelude::*;
 use dioxus_i18n::t;
-use mitsuzo_types::{
-    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
-    AccountXWingKeyRequest, AccountXWingKeyResponse, ChallengeResponse, ChangeNameRequest,
-    DataType, InboxResponse, PasteInboxListing, RegisterAccountRequest,
-};
 use mitsuzo_core::{
     decapsulate_xwing_account, derive_account_scalar, derive_xwing_account_public_key,
     kid_from_pubkey, kid_from_xwing_pubkey, lock_account_key, open_challenge, pubkey_from_scalar,
     unlock_account_key,
+};
+use mitsuzo_types::{
+    AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, ChallengeResponse, ChangeNameRequest,
+    DataType, InboxResponse, PasteInboxListing, RegisterAccountRequest,
 };
 use serde::{Deserialize, Serialize};
 

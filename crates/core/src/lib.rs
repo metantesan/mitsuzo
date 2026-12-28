@@ -2,6 +2,7 @@ mod account;
 mod chacha;
 mod cipher;
 mod content;
+mod metadata;
 mod password;
 mod xchacha;
 mod xwing;
@@ -16,6 +17,9 @@ pub use cipher::{
 };
 pub use content::generate_content_key;
 pub use content::*;
+pub use metadata::{
+    MAX_ENCRYPTED_METADATA_LEN, decrypt_metadata, derive_metadata_key, encrypt_metadata,
+};
 pub use orion::hazardous::hash::blake3::Blake3 as Blake3Hasher;
 pub use password::{EncryptionSetup, compute_password_hash, get_argon2_params};
 pub(crate) use password::{generate_salt, hkdf_expand_sha256, hmac_sha256};

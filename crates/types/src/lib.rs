@@ -75,6 +75,9 @@ mod serde_bytes_48 {
 pub enum DataType {
     Text,
     File,
+    /// Coarse hint for v2 encrypted-metadata pastes. The real kind and all
+    /// file/directory metadata live inside encrypted metadata.
+    Bundle,
 }
 
 /// Password-wrapped content encryption key (envelope encryption).
@@ -547,6 +550,186 @@ pub struct GetStatsResponse {
     pub max_file_size: u64,
 }
 
+/// Explicit protocol version markers. Legacy frames have no version prefix
+/// and remain readable through `split_versioned_paste_frame`.
+pub const PROTOCOL_VERSION_LEGACY: u16 = 1;
+pub const PROTOCOL_VERSION_ENCRYPTED_BUNDLE: u16 = 2;
+
+/// Prefix for the v2 create request carrying encrypted metadata.
+pub const ENCRYPTED_CREATE_FORMAT_MARKER: &[u8; 8] = b"MITSUE2C";
+/// Prefix for the v2 authenticated download frame.
+pub const ENCRYPTED_FRAME_FORMAT_MARKER: &[u8; 8] = b"MITSUE2R";
+/// Magic prefix for encrypted metadata produced by `mitsuzo-core`.
+pub const ENCRYPTED_METADATA_MAGIC: &[u8; 8] = b"MITSUM2\0";
+pub const ENCRYPTED_METADATA_VERSION: u16 = 2;
+/// Magic prefix for the v2 end-of-stream commitment record.
+pub const V2_COMMITMENT_MAGIC: &[u8; 8] = b"MITSUC2\0";
+
+#[derive(
+    Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub enum CipherSuite {
+    ChaCha20Poly1305,
+    XChaCha20Poly1305,
+}
+
+impl CipherSuite {
+    pub fn nonce_len(self) -> usize {
+        match self {
+            Self::ChaCha20Poly1305 => 12,
+            Self::XChaCha20Poly1305 => 24,
+        }
+    }
+}
+
+/// Version 2 paste creation request. All user-visible file and bundle metadata
+/// travels in `encrypted_metadata`; the server only receives delivery and
+/// authorization state.
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct CreatePasteV2Request {
+    pub protocol_version: u16,
+    pub cipher: CipherSuite,
+    pub nonce: Vec<u8>,
+    pub salt: Option<[u8; 16]>,
+    pub password_hash: Option<[u8; 32]>,
+    pub key: Option<KeyEnvelope>,
+    pub try_count: Option<u32>,
+    pub ttl_seconds: Option<u32>,
+    pub allow_download: bool,
+    pub burn_after_read: bool,
+    pub burn_receipt_hash: [u8; 32],
+    pub recipient: Option<RecipientEnvelope>,
+    pub recipient_pub: Option<[u8; 32]>,
+    pub xwing_ciphertext: Option<Vec<u8>>,
+    /// Number of transport-independent content ciphertext chunks (excluding
+    /// the final v2 commitment chunk).
+    pub total_chunks: u32,
+    /// Exact ciphertext payload size including the v2 commitment chunk.
+    pub ciphertext_size: u64,
+    pub encrypted_metadata: Vec<u8>,
+}
+
+pub fn encode_v2_create(request: &CreatePasteV2Request) -> Vec<u8> {
+    let encoded = bitcode::encode(request);
+    let mut result = Vec::with_capacity(8 + encoded.len());
+    result.extend_from_slice(ENCRYPTED_CREATE_FORMAT_MARKER);
+    result.extend_from_slice(&encoded);
+    result
+}
+
+/// Version 2 download metadata header. File names, MIME types, manifests, and
+/// paths are only present inside `encrypted_metadata`.
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct GetPasteV2Header {
+    pub protocol_version: u16,
+    pub id: String,
+    pub cipher: CipherSuite,
+    pub nonce: Vec<u8>,
+    pub total_chunks: u32,
+    pub ciphertext_size: u64,
+    pub allow_download: bool,
+    pub key: Option<KeyEnvelope>,
+    pub try_count: u32,
+    pub ttl: u64,
+    pub burn_after_read: bool,
+    pub recipient: Option<RecipientEnvelope>,
+    pub xwing_ciphertext: Option<Vec<u8>>,
+    pub encrypted_metadata: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct V2PasteFrame {
+    pub header: GetPasteV2Header,
+}
+
+impl GetPasteV2Header {
+    /// `[u32 LE inner_len][marker][bitcode(V2PasteFrame)]`, matching the
+    /// legacy length-prefixed frame envelope so streaming parsers stay simple.
+    pub fn encode_v2_frame(&self) -> Vec<u8> {
+        let encoded = bitcode::encode(&V2PasteFrame {
+            header: self.clone(),
+        });
+        let inner_len = 8 + encoded.len();
+        let mut out = Vec::with_capacity(4 + inner_len);
+        out.extend_from_slice(&(inner_len as u32).to_le_bytes());
+        out.extend_from_slice(ENCRYPTED_FRAME_FORMAT_MARKER);
+        out.extend_from_slice(&encoded);
+        out
+    }
+}
+
+/// Parse a v2 metadata frame, returning the header and trailing ciphertext.
+pub fn split_v2_paste_frame(data: &[u8]) -> Result<(GetPasteV2Header, &[u8]), String> {
+    if data.len() < 4 {
+        return Err("truncated paste frame".to_string());
+    }
+    let len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let end = 4usize
+        .checked_add(len)
+        .ok_or("invalid paste frame length")?;
+    if end > data.len() {
+        return Err("truncated paste frame".to_string());
+    }
+    let header = &data[4..end];
+    if !header.starts_with(ENCRYPTED_FRAME_FORMAT_MARKER) {
+        return Err("not a v2 paste frame".to_string());
+    }
+    let frame: V2PasteFrame = bitcode::decode(&header[8..]).map_err(|error| error.to_string())?;
+    if frame.header.protocol_version != PROTOCOL_VERSION_ENCRYPTED_BUNDLE {
+        return Err("unsupported paste protocol version".to_string());
+    }
+    Ok((frame.header, &data[end..]))
+}
+
+/// Explicitly versioned frame parser used by new clients.
+pub enum VersionedPasteFrame<'a> {
+    Legacy {
+        header: GetPasteHeader,
+        xchacha_nonce: Option<[u8; 24]>,
+        xwing_ciphertext: Option<Vec<u8>>,
+        ciphertext: &'a [u8],
+        blake3_integrity: bool,
+    },
+    V2 {
+        header: GetPasteV2Header,
+        ciphertext: &'a [u8],
+    },
+}
+
+pub fn split_versioned_paste_frame(data: &[u8]) -> Result<VersionedPasteFrame<'_>, String> {
+    if data.len() < 4 {
+        return Err("truncated paste frame".to_string());
+    }
+    let len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let inner_start = 4usize.checked_add(0).ok_or("invalid paste frame length")?;
+    let inner_end = inner_start
+        .checked_add(len)
+        .ok_or("invalid paste frame length")?;
+    if inner_end > data.len() {
+        return Err("truncated paste frame".to_string());
+    }
+    if data[inner_start..inner_end].starts_with(ENCRYPTED_FRAME_FORMAT_MARKER) {
+        let (header, ciphertext) = split_v2_paste_frame(data)?;
+        return Ok(VersionedPasteFrame::V2 { header, ciphertext });
+    }
+    let (header, xchacha_nonce, xwing_ciphertext, ciphertext, blake3_integrity) =
+        split_paste_frame_with_nonce(data)?;
+    Ok(VersionedPasteFrame::Legacy {
+        header,
+        xchacha_nonce,
+        xwing_ciphertext,
+        ciphertext,
+        blake3_integrity,
+    })
+}
+
+/// Ciphertext length of the fixed v2 commitment record for a paste ID.
+pub fn v2_commitment_ciphertext_len(paste_id_len: usize) -> usize {
+    // magic(8) + version(2) + id_len(2) + id + total_chunks(4) + archive_len(8)
+    // + manifest_hash(32) + archive_hash(32) + AEAD tag(16)
+    104usize.saturating_add(paste_id_len)
+}
+
 #[cfg(test)]
 mod frame_tests {
     use super::*;
@@ -597,5 +780,66 @@ mod frame_tests {
         assert_eq!(kem, None);
         assert_eq!(body, b"body");
         assert!(integrity);
+    }
+
+    #[test]
+    fn v2_frames_are_versioned_and_parser_keeps_legacy_support() {
+        let legacy = GetPasteHeader {
+            id: "123456".into(),
+            nonce: [1; 12],
+            data_type: DataType::Text,
+            filename: None,
+            content_type: None,
+            total_size: 5,
+            total_chunks: 1,
+            allow_download: true,
+            key: None,
+            try_count: 5,
+            ttl: 60,
+            burn_after_read: false,
+            recipient: None,
+        };
+        let mut legacy_frame = legacy.encode_frame();
+        legacy_frame.extend_from_slice(b"legacy-body");
+        match split_versioned_paste_frame(&legacy_frame).unwrap() {
+            VersionedPasteFrame::Legacy {
+                header, ciphertext, ..
+            } => {
+                assert_eq!(header, legacy);
+                assert_eq!(ciphertext, b"legacy-body");
+            }
+            VersionedPasteFrame::V2 { .. } => panic!("expected legacy frame"),
+        }
+
+        let header = GetPasteV2Header {
+            protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+            id: "654321".into(),
+            cipher: CipherSuite::XChaCha20Poly1305,
+            nonce: vec![9; 24],
+            total_chunks: 3,
+            ciphertext_size: 1234,
+            allow_download: true,
+            key: None,
+            try_count: 4,
+            ttl: 120,
+            burn_after_read: true,
+            recipient: None,
+            xwing_ciphertext: None,
+            encrypted_metadata: vec![7; 64],
+        };
+        let mut frame = header.encode_v2_frame();
+        frame.extend_from_slice(b"v2-body");
+        match split_versioned_paste_frame(&frame).unwrap() {
+            VersionedPasteFrame::V2 {
+                header: parsed,
+                ciphertext,
+            } => {
+                assert_eq!(parsed, header);
+                assert_eq!(ciphertext, b"v2-body");
+            }
+            VersionedPasteFrame::Legacy { .. } => panic!("expected v2 frame"),
+        }
+        assert!(split_v2_paste_frame(&legacy_frame).is_err());
+        assert_eq!(v2_commitment_ciphertext_len(6), 110);
     }
 }

@@ -150,6 +150,24 @@ impl ContentCipherKind {
     }
 }
 
+impl From<mitsuzo_types::CipherSuite> for ContentCipherKind {
+    fn from(suite: mitsuzo_types::CipherSuite) -> Self {
+        match suite {
+            mitsuzo_types::CipherSuite::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
+            mitsuzo_types::CipherSuite::XChaCha20Poly1305 => Self::XChaCha20Poly1305,
+        }
+    }
+}
+
+impl ContentCipherKind {
+    pub fn suite(self) -> mitsuzo_types::CipherSuite {
+        match self {
+            Self::ChaCha20Poly1305 => mitsuzo_types::CipherSuite::ChaCha20Poly1305,
+            Self::XChaCha20Poly1305 => mitsuzo_types::CipherSuite::XChaCha20Poly1305,
+        }
+    }
+}
+
 impl ContentCipher for ContentCipherKind {
     const NONCE_LEN: usize = 24;
     fn encrypt_chunk(
