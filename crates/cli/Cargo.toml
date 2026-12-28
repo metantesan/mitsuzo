@@ -21,6 +21,7 @@ futures.workspace = true
 indicatif.workspace = true
 mime_guess.workspace = true
 mitsuzo-bundle.workspace = true
+mitsuzo-capsule.workspace = true
 mitsuzo-types.workspace = true
 mitsuzo-core.workspace = true
 reqwest.workspace = true

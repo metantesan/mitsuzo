@@ -17,10 +17,10 @@ use mitsuzo_core::{
     verify_v2_commitment,
 };
 use mitsuzo_types::{
-    AccountProfileResponse, CipherSuite, CreatePasteV2Request, DataType, GetPasteV2Header,
-    InitPasteResponse, KeyEnvelope, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, RecipientEnvelope,
-    VersionedPasteFrame, encode_v2_create, split_versioned_paste_frame,
-    v2_commitment_ciphertext_len,
+    AccountProfileResponse, CAPSULE_COMMITMENT_RECORD_LEN, CipherSuite, CreatePasteV2Request,
+    DataType, GetPasteV2Header, InitPasteResponse, KeyEnvelope, PROTOCOL_VERSION_CAPSULE,
+    PROTOCOL_VERSION_ENCRYPTED_BUNDLE, RecipientEnvelope, VersionedPasteFrame, encode_v2_create,
+    split_versioned_paste_frame, v2_commitment_ciphertext_len,
 };
 use reqwest::{Client, StatusCode};
 use std::fs::File;
@@ -744,8 +744,13 @@ fn open_manifest(
     }
     let archive_size =
         usize::try_from(manifest.archive_size).map_err(|_| eyre::eyre!("Archive too large"))?;
+    let commitment_len = if header.protocol_version == PROTOCOL_VERSION_CAPSULE {
+        CAPSULE_COMMITMENT_RECORD_LEN as u64
+    } else {
+        v2_commitment_ciphertext_len(header.id.len()) as u64
+    };
     let expected_ciphertext_size = (get_ciphertext_size(archive_size) as u64)
-        .checked_add(v2_commitment_ciphertext_len(header.id.len()) as u64)
+        .checked_add(commitment_len)
         .ok_or_else(|| eyre::eyre!("Ciphertext size overflow"))?;
     if expected_ciphertext_size != header.ciphertext_size {
         eyre::bail!("Metadata length does not match header ciphertext size");
@@ -1085,7 +1090,11 @@ async fn pump_v2_payload(
     let archive_size =
         usize::try_from(manifest.archive_size).map_err(|_| eyre::eyre!("Archive too large"))?;
     let data_cipher_len = get_ciphertext_size(archive_size) as u64;
-    let commitment_len = v2_commitment_ciphertext_len(header.id.len());
+    let commitment_len = if header.protocol_version == PROTOCOL_VERSION_CAPSULE {
+        CAPSULE_COMMITMENT_RECORD_LEN
+    } else {
+        v2_commitment_ciphertext_len(header.id.len())
+    };
     let expected_total = data_cipher_len
         .checked_add(commitment_len as u64)
         .ok_or_else(|| eyre::eyre!("Ciphertext size overflow"))?;
@@ -1264,19 +1273,26 @@ async fn pump_v2_payload(
             eyre::bail!("Ciphertext was truncated or had the wrong length");
         }
         decoder.finish().map_err(|error| eyre::eyre!(error))?;
-        let committed_archive_hash = verify_v2_commitment(
-            cipher,
-            cek,
-            &header.nonce,
-            &commitment,
-            V2CommitmentContext {
-                paste_id: &header.id,
-                total_chunks: header.total_chunks,
-                archive_len: manifest.archive_size,
-                manifest_hash,
-            },
-        )
-        .map_err(|error| eyre::eyre!(error))?;
+        let committed_archive_hash = if header.protocol_version == PROTOCOL_VERSION_CAPSULE {
+            let verified =
+                mitsuzo_capsule::verify_online_capsule_commitment(header, &commitment, cek)
+                    .map_err(|error| eyre::eyre!(error))?;
+            verified.archive_hash
+        } else {
+            verify_v2_commitment(
+                cipher,
+                cek,
+                &header.nonce,
+                &commitment,
+                V2CommitmentContext {
+                    paste_id: &header.id,
+                    total_chunks: header.total_chunks,
+                    archive_len: manifest.archive_size,
+                    manifest_hash,
+                },
+            )
+            .map_err(|error| eyre::eyre!(error))?
+        };
         let summary = extractor
             .finish()
             .map_err(|error| eyre::eyre!(error.to_string()))?;
@@ -1433,7 +1449,7 @@ async fn handle_legacy_frame(
                     ciphertext.to_vec(),
                     blake3_integrity,
                 )),
-                VersionedPasteFrame::V2 { .. } => None,
+                VersionedPasteFrame::V2 { .. } | VersionedPasteFrame::Capsule { .. } => None,
             })
             .ok_or_else(|| eyre::eyre!("Invalid legacy paste frame"))?;
     if options.list {
@@ -1521,7 +1537,8 @@ async fn process_response(
     let stream: HttpByteStream = Box::pin(response.bytes_stream());
     let (frame_bytes, leftover, stream) = read_frame_from_stream(stream).await?;
     match split_versioned_paste_frame(&frame_bytes) {
-        Ok(VersionedPasteFrame::V2 { header, .. }) => {
+        Ok(VersionedPasteFrame::V2 { header, .. })
+        | Ok(VersionedPasteFrame::Capsule { header, .. }) => {
             handle_v2_frame(
                 header, leftover, stream, access, options, client, base_url, target_id,
             )

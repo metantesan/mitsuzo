@@ -11,10 +11,11 @@ use mitsuzo_core::{
 };
 use mitsuzo_types::{
     AccountKeyBlob, AccountProfileResponse, AccountRegistrationChallenge, AccountRegistrationProof,
-    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN, CHUNK_SIZE,
-    ChallengeResponse, ChangePasswordRequest, DataType, ENCRYPTED_FRAME_FORMAT_MARKER,
-    GetSaltResponse, KeyEnvelope, PasteAuthMode, RegisterAccountRequest, VersionedPasteFrame,
-    blake3_metadata_binding, split_paste_frame_with_nonce, split_versioned_paste_frame,
+    AccountXWingKeyRequest, AccountXWingKeyResponse, BLAKE3_COMMITMENT_CIPHERTEXT_LEN,
+    CAPSULE_FRAME_FORMAT_MARKER, CHUNK_SIZE, ChallengeResponse, ChangePasswordRequest, DataType,
+    ENCRYPTED_FRAME_FORMAT_MARKER, GetSaltResponse, KeyEnvelope, PasteAuthMode,
+    RegisterAccountRequest, VersionedPasteFrame, blake3_metadata_binding,
+    split_paste_frame_with_nonce, split_versioned_paste_frame,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -1059,7 +1060,10 @@ async fn main() -> eyre::Result<()> {
                 .get(mitsuzo_types::DOWNLOAD_TOKEN_HEADER)
                 .cloned();
             let meta_body = meta_resp.bytes().await?;
-            if meta_body.len() >= 12 && &meta_body[4..12] == ENCRYPTED_FRAME_FORMAT_MARKER {
+            if meta_body.len() >= 12
+                && (&meta_body[4..12] == ENCRYPTED_FRAME_FORMAT_MARKER
+                    || &meta_body[4..12] == CAPSULE_FRAME_FORMAT_MARKER)
+            {
                 return bundle_cli::download_v2_password(
                     &client,
                     &base_url,
@@ -1283,7 +1287,8 @@ async fn main() -> eyre::Result<()> {
             }
             let key_body = key_resp.bytes().await?;
             let envelope = match split_versioned_paste_frame(&key_body) {
-                Ok(VersionedPasteFrame::V2 { header, .. }) => header.key,
+                Ok(VersionedPasteFrame::V2 { header, .. })
+                | Ok(VersionedPasteFrame::Capsule { header, .. }) => header.key,
                 Ok(VersionedPasteFrame::Legacy { header, .. }) => header.key,
                 Err(e) => return Err(eyre::eyre!("Invalid paste frame: {}", e)),
             };
