@@ -376,3 +376,14 @@ local-export-online = برون‌ریزی به Paste آنلاین
 local-online-import-title = درون‌ریزی Paste آنلاین
 local-online-import-desc = Paste آنلاین v2 یا v3 مبتنی بر کپسول را بدون رمزنگاری مجدد محتوا به ذخیره‌سازی رمزنگاری‌شدهٔ محلی درون‌ریزی کنید.
 local-import-online = درون‌ریزی به ذخیره‌سازی محلی
+
+paste-capsule-title = فایل کپسول
+paste-capsule-desc = این Paste را به‌صورت کپسول قابل حمل و رمزنگاری‌شدهٔ .mitsu دانلود کنید یا آن را در میتسوزو محلی ذخیره کنید. رمز عبور کپسول به‌طور جداگانه دسته‌کلید کپسول را محافظت می‌کند.
+paste-capsule-password-placeholder = رمز عبور کپسول
+paste-download-capsule = دانلود .mitsu
+paste-save-local-capsule = ذخیره در محلی
+paste-capsule-downloaded = کپسول با پسوند .mitsu دانلود شد
+paste-capsule-saved-local = کپسول در میتسوزو محلی ذخیره شد
+
+recipient-list-title = گیرندگان ({ $count })
+recipient-already-selected = گیرنده قبلاً انتخاب شده است

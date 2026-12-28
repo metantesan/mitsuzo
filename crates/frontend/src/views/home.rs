@@ -23,9 +23,10 @@ use mitsuzo_core::{
     generate_content_key, get_ciphertext_size, seal_content_key_for_xwing,
 };
 use mitsuzo_types::{
-    AccountProfileResponse, CHUNK_SIZE, ChunkInfoResponse, CipherSuite, CreatePasteV2Request,
-    GetStatsResponse, InitPasteResponse, KeyEnvelope, MAX_PASTE_SIZE,
-    PROTOCOL_VERSION_ENCRYPTED_BUNDLE, RecipientEnvelope, UPLOAD_CHUNK_SIZE, encode_v2_create,
+    AccountProfileResponse, CHUNK_SIZE, ChunkInfoResponse, CipherSuite, CreatePasteMultiRequest,
+    CreatePasteV2Request, GetStatsResponse, InitPasteResponse, KeyEnvelope, MAX_PASTE_SIZE,
+    MultiRecipientEnvelope, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, RecipientEnvelope,
+    UPLOAD_CHUNK_SIZE, encode_multi_recipient_create, encode_v2_create,
     v2_commitment_ciphertext_len,
 };
 use std::sync::{
@@ -281,6 +282,13 @@ pub fn home_view() -> Element {
     let mut ttl_custom = use_signal(|| "43200".to_string());
     let recipient = use_recipient_target();
     let recipient_ephemerals = use_recipient_ephemerals();
+    let mut selected_recipients = use_signal(move || {
+        recipient
+            .read()
+            .clone()
+            .into_iter()
+            .collect::<Vec<RecipientTarget>>()
+    });
     let mut recipient_search = use_signal(String::new);
     let mut use_xchacha = use_signal(|| true);
     let mut cipher_menu_open = use_signal(|| false);
@@ -292,16 +300,9 @@ pub fn home_view() -> Element {
         }
     });
 
-    let cancel_recipient = {
-        let mut recipient = recipient;
-        move |_| {
-            recipient.set(None);
-        }
-    };
-
     let search_recipient = {
         let mut recipient_search = recipient_search;
-        let mut recipient = recipient;
+        let mut selected_recipients = selected_recipients;
         let mut popup_ctx = popup_ctx;
         move |_| {
             let query = recipient_search.read().trim().to_string();
@@ -322,17 +323,26 @@ pub fn home_view() -> Element {
                             }
                             match fetch_xwing_public_key(&p.kid).await {
                                 Ok(xwing_pubkey) => {
-                                    recipient.set(Some(RecipientTarget {
+                                    let target = RecipientTarget {
                                         kid: p.kid,
                                         kid_prefix: p.kid_prefix,
                                         pubkey: p.pubkey,
                                         xwing_pubkey,
                                         name: p.name.clone(),
-                                    }));
-                                    recipient_search.set(String::new());
-                                    popup_ctx
-                                        .write()
-                                        .show_success(t!("recipient-found", name: p.name));
+                                    };
+                                    let mut list = selected_recipients.read().clone();
+                                    if list.iter().any(|item| item.kid == target.kid) {
+                                        popup_ctx
+                                            .write()
+                                            .show_error(t!("recipient-already-selected"));
+                                    } else {
+                                        list.push(target);
+                                        selected_recipients.set(list);
+                                        recipient_search.set(String::new());
+                                        popup_ctx
+                                            .write()
+                                            .show_success(t!("recipient-found", name: p.name));
+                                    }
                                 }
                                 Err(e) => popup_ctx.write().show_error(e),
                             }
@@ -428,7 +438,7 @@ pub fn home_view() -> Element {
         move |_| {
             spawn(async move {
                 let mode = *encrypt_mode.read();
-                let recipient_info = recipient.read().clone();
+                let recipient_targets = selected_recipients.read().clone();
                 let password = password_input.read().clone();
                 let password_mode = mode == EncryptMode::Password;
                 let auto_password = password_mode && password.is_empty();
@@ -452,7 +462,7 @@ pub fn home_view() -> Element {
                 } else {
                     password
                 };
-                if !password_mode && recipient_info.is_none() {
+                if !password_mode && recipient_targets.is_empty() {
                     popup_ctx.write().show_error(t!("recipient-required"));
                     return;
                 }
@@ -625,6 +635,7 @@ pub fn home_view() -> Element {
                     return;
                 }
                 let mut session_ephemeral: Option<SenderEphemeralKey> = None;
+                let mut multi_recipients: Vec<MultiRecipientEnvelope> = Vec::new();
                 let (
                     salt,
                     password_hash,
@@ -633,41 +644,69 @@ pub fn home_view() -> Element {
                     recipient_pub,
                     xwing_ciphertext,
                 ) = if !password_mode {
-                    let Some(target) = recipient_info.as_ref() else {
-                        return;
-                    };
-                    let (shared_secret, kem_ciphertext, env_nonce, sealed_cek) =
-                        match seal_content_key_for_xwing(&target.xwing_pubkey, &content_key) {
-                            Ok(result) => result,
-                            Err(e) => {
-                                popup_ctx.write().show_error(t!(
-                                    "error-encryption-failed",
-                                    error: e.to_string()
-                                ));
-                                create_cancel.set(None);
-                                progress.set(None);
-                                return;
-                            }
-                        };
-                    session_ephemeral = Some(SenderEphemeralKey {
-                        recipient_kid: target.kid,
-                        recipient_pub: target.pubkey,
-                        ephemeral_priv: [0; 32],
-                        xwing_shared_secret: Some(shared_secret),
-                    });
-                    (
-                        None,
-                        None,
-                        None,
-                        Some(RecipientEnvelope {
+                    if recipient_targets.len() == 1 {
+                        let target = &recipient_targets[0];
+                        let (shared_secret, kem_ciphertext, env_nonce, sealed_cek) =
+                            match seal_content_key_for_xwing(&target.xwing_pubkey, &content_key) {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    popup_ctx.write().show_error(t!(
+                                        "error-encryption-failed",
+                                        error: e.to_string()
+                                    ));
+                                    create_cancel.set(None);
+                                    progress.set(None);
+                                    return;
+                                }
+                            };
+                        session_ephemeral = Some(SenderEphemeralKey {
                             recipient_kid: target.kid,
-                            ephemeral_pub: [0; 32],
-                            nonce: env_nonce,
-                            sealed_cek,
-                        }),
-                        Some(target.pubkey),
-                        Some(kem_ciphertext),
-                    )
+                            recipient_pub: target.pubkey,
+                            ephemeral_priv: [0; 32],
+                            xwing_shared_secret: Some(shared_secret),
+                        });
+                        (
+                            None,
+                            None,
+                            None,
+                            Some(RecipientEnvelope {
+                                recipient_kid: target.kid,
+                                ephemeral_pub: [0; 32],
+                                nonce: env_nonce,
+                                sealed_cek,
+                            }),
+                            Some(target.pubkey),
+                            Some(kem_ciphertext),
+                        )
+                    } else {
+                        for target in &recipient_targets {
+                            let (_shared_secret, kem_ciphertext, env_nonce, sealed_cek) =
+                                match seal_content_key_for_xwing(&target.xwing_pubkey, &content_key)
+                                {
+                                    Ok(result) => result,
+                                    Err(e) => {
+                                        popup_ctx.write().show_error(t!(
+                                            "error-encryption-failed",
+                                            error: e.to_string()
+                                        ));
+                                        create_cancel.set(None);
+                                        progress.set(None);
+                                        return;
+                                    }
+                                };
+                            multi_recipients.push(MultiRecipientEnvelope {
+                                recipient: RecipientEnvelope {
+                                    recipient_kid: target.kid,
+                                    ephemeral_pub: [0; 32],
+                                    nonce: env_nonce,
+                                    sealed_cek,
+                                },
+                                recipient_pub: target.pubkey,
+                                xwing_ciphertext: kem_ciphertext,
+                            });
+                        }
+                        (None, None, None, None, None, None)
+                    }
                 } else {
                     let setup = match encrypt_setup(&password, &content_key) {
                         Ok(data) => data,
@@ -749,34 +788,52 @@ pub fn home_view() -> Element {
                         return;
                     }
                 };
-                let request = CreatePasteV2Request {
-                    protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
-                    cipher: cipher_suite,
-                    nonce: nonce.clone(),
-                    salt,
-                    password_hash,
-                    key: key_envelope,
-                    try_count: if recipient_envelope.is_some() {
-                        None
-                    } else {
-                        try_count
-                    },
-                    ttl_seconds: ttl_seconds_option,
-                    allow_download: !*disable_download.read(),
-                    burn_after_read: burn_after,
-                    burn_receipt_hash: if burn_after {
-                        compute_burn_receipt(&content_key)
-                    } else {
-                        [0u8; 32]
-                    },
-                    recipient: recipient_envelope,
-                    recipient_pub,
-                    xwing_ciphertext,
-                    total_chunks,
-                    ciphertext_size,
-                    encrypted_metadata,
+                let burn_receipt_hash = if burn_after {
+                    compute_burn_receipt(&content_key)
+                } else {
+                    [0u8; 32]
                 };
-                let header_bytes = encode_v2_create(&request);
+                let header_bytes = if !multi_recipients.is_empty() {
+                    let request = CreatePasteMultiRequest {
+                        protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+                        cipher: cipher_suite,
+                        nonce: nonce.clone(),
+                        ttl_seconds: ttl_seconds_option,
+                        allow_download: !*disable_download.read(),
+                        burn_after_read: burn_after,
+                        burn_receipt_hash,
+                        total_chunks,
+                        ciphertext_size,
+                        encrypted_metadata,
+                        recipients: multi_recipients,
+                    };
+                    encode_multi_recipient_create(&request)
+                } else {
+                    let request = CreatePasteV2Request {
+                        protocol_version: PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+                        cipher: cipher_suite,
+                        nonce: nonce.clone(),
+                        salt,
+                        password_hash,
+                        key: key_envelope,
+                        try_count: if recipient_envelope.is_some() {
+                            None
+                        } else {
+                            try_count
+                        },
+                        ttl_seconds: ttl_seconds_option,
+                        allow_download: !*disable_download.read(),
+                        burn_after_read: burn_after,
+                        burn_receipt_hash,
+                        recipient: recipient_envelope,
+                        recipient_pub,
+                        xwing_ciphertext,
+                        total_chunks,
+                        ciphertext_size,
+                        encrypted_metadata,
+                    };
+                    encode_v2_create(&request)
+                };
                 progress.set(Some(ProgressState {
                     status: t!("progress-initiating-upload"),
                     progress: 20.0,
@@ -1273,19 +1330,34 @@ pub fn home_view() -> Element {
                 }
             }
 
-            if account_mode
-                && let Some(target) = recipient.read().as_ref()
-            {
+            if account_mode && !selected_recipients.read().is_empty() {
                 div {
-                    class: "w-full max-w-xl mb-4 p-4 bg-accent/15 border border-accent rounded-lg flex justify-between items-center",
-                    span {
+                    class: "w-full max-w-xl mb-4 p-4 bg-accent/15 border border-accent rounded-lg space-y-2",
+                    div {
                         class: "text-sm font-semibold text-accent",
-                        {t!("recipient-banner", name: target.name.clone(), kid: target.kid_prefix_hex())}
+                        {t!("recipient-list-title", count: selected_recipients.read().len())}
                     }
-                    button {
-                        class: "text-sm text-muted hover:text-danger transition-colors",
-                        onclick: cancel_recipient,
-                        {t!("recipient-cancel")}
+                    for (index, target) in selected_recipients.read().iter().cloned().enumerate() {
+                        div {
+                            key: "{target.kid_prefix_hex()}-{index}",
+                            class: "flex items-center justify-between gap-2 p-2 rounded bg-surface border border-border",
+                            div {
+                                class: "min-w-0",
+                                p { class: "text-sm font-semibold truncate", "{target.name}" }
+                                p { class: "text-xs text-muted font-mono break-all", "{target.kid_prefix_hex()}" }
+                            }
+                            button {
+                                class: "px-2 py-1 text-xs text-danger border border-border rounded",
+                                onclick: move |_| {
+                                    let mut list = selected_recipients.read().clone();
+                                    if index < list.len() {
+                                        list.remove(index);
+                                    }
+                                    selected_recipients.set(list);
+                                },
+                                {t!("recipient-cancel")}
+                            }
+                        }
                     }
                 }
             }
@@ -1469,9 +1541,7 @@ pub fn home_view() -> Element {
                 }
             }
 
-            if account_mode
-                && recipient.read().is_none()
-            {
+            if account_mode {
                 div {
                     class: "w-full max-w-xl mb-4",
                     label {
@@ -1482,12 +1552,14 @@ pub fn home_view() -> Element {
                         class: "flex gap-2",
                         input {
                             class: "flex-1 p-4 bg-surface text-text rounded-lg border border-border focus:outline-none focus:ring-2 focus:ring-accent",
+                            id: "recipient-search-input",
                             placeholder: "{t!(\"recipient-search-placeholder\")}",
                             oninput: move |evt| recipient_search.set(evt.value()),
                             value: "{recipient_search}",
                         }
                         button {
                             class: "px-4 py-2 bg-elevated text-text font-semibold rounded-lg hover:bg-accent hover:text-bg transition-all duration-200",
+                            id: "recipient-search-button",
                             onclick: search_recipient,
                             {t!("recipient-search-button")}
                         }

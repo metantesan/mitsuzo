@@ -7,6 +7,7 @@ use crate::bundle_web::{
     ExtractCallbacks, TarStream, extract_v2_stream, fetch_stream, read_all_remaining,
     read_frame_from_stream,
 };
+use crate::capsule_web::LocalStorage;
 use crate::components::PopupContext;
 use crate::sanitize_id;
 use crate::utils::{
@@ -15,19 +16,27 @@ use crate::utils::{
 use base64::{Engine as _, engine::general_purpose};
 use dioxus::prelude::*;
 use dioxus_i18n::t;
-use mitsuzo_bundle::{BundleKind, BundleManifest, decode_manifest, encode_manifest};
+use mitsuzo_bundle::{
+    ArchiveExtractor, BundleKind, BundleManifest, decode_manifest, encode_manifest,
+};
+use mitsuzo_capsule::{
+    CapsuleDescriptor, ProtectionSpec, build_keyring, descriptor_hash, encode_prefix,
+    random_content_id, seal_capsule_commitment_for_content, verify_online_capsule_commitment,
+};
 use mitsuzo_core::{
-    Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, compute_burn_receipt,
-    compute_password_hash, derive_keys, encrypt_setup, get_chunk_bounds, get_plaintext_size,
-    kid_from_pubkey, open_content_key_for_legacy_xwing, open_content_key_for_recipient,
+    Blake3CommitmentContext, Blake3Hasher, ContentCipherKind, ContentStreamDecoder,
+    V2CommitmentContext, compute_burn_receipt, compute_password_hash, derive_keys, encrypt_setup,
+    get_chunk_bounds, get_ciphertext_size, get_plaintext_size, kid_from_pubkey,
+    open_content_key_for_legacy_xwing, open_content_key_for_recipient,
     open_content_key_for_xwing_account, open_content_key_for_xwing_shared, unwrap_content_key,
-    verify_blake3_commitment,
+    verify_blake3_commitment, verify_v2_commitment,
 };
 use mitsuzo_types::{
-    BLAKE3_COMMITMENT_CIPHERTEXT_LEN, ChangePasswordRequest, DataType, FailedAttempt,
-    GetPasteHeader, GetPasteV2Header, GetSaltResponse, KeyEnvelope, PasteAuthMode,
-    RecipientAuthChallenge, VersionedPasteFrame, blake3_metadata_binding,
-    split_paste_frame_with_nonce, split_versioned_paste_frame,
+    BLAKE3_COMMITMENT_CIPHERTEXT_LEN, CAPSULE_COMMITMENT_RECORD_LEN, ChangePasswordRequest,
+    DataType, FailedAttempt, GetPasteHeader, GetPasteV2Header, GetSaltResponse, KeyEnvelope,
+    PROTOCOL_VERSION_CAPSULE, PasteAuthMode, RecipientAuthChallenge, VersionedPasteFrame,
+    blake3_metadata_binding, split_paste_frame_with_nonce, split_versioned_paste_frame,
+    v2_commitment_ciphertext_len,
 };
 use wasm_bindgen::JsCast;
 use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, Url, js_sys};
@@ -121,6 +130,7 @@ pub struct PasteContent {
     pub content_type: Option<String>,
     pub allow_download: bool,
     pub bundle: Option<BundleViewState>,
+    pub capsule: Option<BundleViewState>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -243,7 +253,7 @@ async fn bundle_auth_headers(
         BundleAuthState::Recipient(key) => {
             let challenge_resp = do_xhr_get(
                 &format!("{}/api/paste/{}/challenge", BASE_URL, id),
-                vec![],
+                vec![("X-Account-Kid".to_string(), to_hex(&key.kid))],
                 |_, _| {},
             )
             .await?;
@@ -312,6 +322,13 @@ async fn handle_v2_bundle(
     if let BundleAuthState::Recipient(key) = auth.clone() {
         recipient_session.set(Some(key));
     }
+    let view_state = BundleViewState {
+        manifest: manifest.clone(),
+        header: header.clone(),
+        manifest_hash,
+        content_key: cek,
+        auth: auth.clone(),
+    };
     let single = manifest.kind == BundleKind::Text || manifest.files.len() == 1;
     if !single {
         paste_content.set(Some(PasteContent {
@@ -320,13 +337,8 @@ async fn handle_v2_bundle(
             filename: None,
             content_type: None,
             allow_download: header.allow_download,
-            bundle: Some(BundleViewState {
-                manifest,
-                header,
-                manifest_hash,
-                content_key: cek,
-                auth,
-            }),
+            bundle: Some(view_state.clone()),
+            capsule: Some(view_state),
         }));
         progress.set(None);
         return;
@@ -431,6 +443,7 @@ async fn handle_v2_bundle(
         content_type: Some(file.content_type),
         allow_download: header.allow_download,
         bundle: None,
+        capsule: Some(view_state),
     }));
     progress.set(None);
 }
@@ -621,6 +634,295 @@ async fn download_bundle_payload(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn download_paste_capsule(
+    current_id: String,
+    state: BundleViewState,
+    password: String,
+    save_local: bool,
+    mut popup_ctx: Signal<PopupContext>,
+    mut progress: Signal<Option<ProgressState>>,
+    mut burn_after_read: Signal<bool>,
+) {
+    let result: Result<(), String> = async {
+        if password.is_empty() {
+            return Err(t!("error-password-empty").to_string());
+        }
+        progress.set(Some(ProgressState {
+            status: t!("progress-downloading-metadata"),
+            progress: 0.0,
+        }));
+        let headers = bundle_auth_headers(&current_id, &state.auth).await?;
+        let fetch = fetch_stream(
+            &format!("{}/api/paste/{}/data", BASE_URL, current_id),
+            &headers,
+        )
+        .await?;
+        if !(200..300).contains(&fetch.status) {
+            return Err(format!("HTTP {}", fetch.status));
+        }
+        let mut pending = Vec::new();
+        let frame_bytes = read_frame_from_stream(&fetch.reader, &mut pending).await?;
+        let header =
+            match split_versioned_paste_frame(&frame_bytes).map_err(|error| error.to_string())? {
+                VersionedPasteFrame::V2 { header, .. }
+                | VersionedPasteFrame::Capsule { header, .. } => header,
+                VersionedPasteFrame::Legacy { .. } => {
+                    return Err("Paste format changed".to_string());
+                }
+            };
+        if header.id != current_id
+            || header.encrypted_metadata != state.header.encrypted_metadata
+            || header.nonce != state.header.nonce
+            || header.cipher != state.header.cipher
+        {
+            return Err("Paste metadata changed".to_string());
+        }
+        let cipher = ContentCipherKind::from(header.cipher);
+        let archive_size = usize::try_from(state.manifest.archive_size)
+            .map_err(|_| "Archive is too large".to_string())?;
+        let content_len = get_ciphertext_size(archive_size);
+        let capsule_payload = header.protocol_version == PROTOCOL_VERSION_CAPSULE;
+        let commitment_len = if capsule_payload {
+            CAPSULE_COMMITMENT_RECORD_LEN
+        } else {
+            v2_commitment_ciphertext_len(header.id.len())
+        };
+        let expected_total = content_len
+            .checked_add(commitment_len)
+            .ok_or_else(|| "Ciphertext size overflow".to_string())?;
+        if header.ciphertext_size != expected_total as u64 {
+            return Err("Paste ciphertext size does not match its manifest".to_string());
+        }
+        let mut decoder = ContentStreamDecoder::new(
+            cipher,
+            &state.content_key,
+            &header.nonce,
+            header.total_chunks,
+            state.manifest.archive_size,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut extractor =
+            ArchiveExtractor::new(&state.manifest, None).map_err(|error| error.to_string())?;
+        let mut content_parts: Vec<Vec<u8>> = Vec::new();
+        let mut plaintext = Vec::new();
+        let mut commitment = Vec::with_capacity(commitment_len);
+        let mut content_remaining = content_len;
+        let mut received = 0u64;
+        let mut last_progress = now_ms();
+        let expected_total_u64 = expected_total as u64;
+        let mut consume = |bytes: &[u8]| -> Result<(), String> {
+            received = received
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "Response size overflow".to_string())?;
+            if received > expected_total_u64 {
+                return Err("Paste ciphertext contained trailing bytes".to_string());
+            }
+            let mut rest = bytes;
+            if content_remaining > 0 {
+                let take = content_remaining.min(rest.len());
+                let piece = &rest[..take];
+                decoder
+                    .push(piece, &mut plaintext)
+                    .map_err(|error| error.to_string())?;
+                if !plaintext.is_empty() {
+                    extractor
+                        .feed(&plaintext, &mut |_chunk| Ok(()))
+                        .map_err(|error| error.to_string())?;
+                    plaintext.clear();
+                }
+                content_parts.push(piece.to_vec());
+                content_remaining -= take;
+                rest = &rest[take..];
+            }
+            if !rest.is_empty() {
+                if commitment.len() + rest.len() > commitment_len {
+                    return Err("Paste ciphertext contained trailing bytes".to_string());
+                }
+                commitment.extend_from_slice(rest);
+            }
+            let current = now_ms();
+            if current - last_progress >= PROGRESS_DEBOUNCE_MS || received >= expected_total_u64 {
+                last_progress = current;
+                let percent = received as f32 / expected_total_u64.max(1) as f32 * 100.0;
+                progress.set(Some(ProgressState {
+                    status: format!(
+                        "Verifying capsule payload · {:.1} / {:.1} MiB",
+                        received as f32 / 1_048_576.0,
+                        expected_total_u64 as f32 / 1_048_576.0
+                    ),
+                    progress: percent,
+                }));
+            }
+            Ok(())
+        };
+        if !pending.is_empty() {
+            let leftover = std::mem::take(&mut pending);
+            consume(&leftover)?;
+        }
+        while let Some(chunk) = crate::bundle_web::next_stream_chunk(&fetch.reader).await? {
+            consume(&chunk)?;
+        }
+        if received != expected_total_u64
+            || content_remaining != 0
+            || commitment.len() != commitment_len
+        {
+            return Err("Paste ciphertext was truncated".to_string());
+        }
+        decoder.finish().map_err(|error| error.to_string())?;
+        let summary = extractor.finish().map_err(|error| error.to_string())?;
+
+        let (descriptor, prefix, final_commitment) = if capsule_payload {
+            let verified =
+                verify_online_capsule_commitment(&header, &commitment, &state.content_key)
+                    .map_err(|error| error.to_string())?;
+            if verified.archive_hash != summary.archive_hash {
+                return Err("Archive hash does not match authenticated commitment".to_string());
+            }
+            let keyring = build_keyring(
+                &verified.descriptor,
+                &verified.descriptor_hash,
+                &state.content_key,
+                vec![ProtectionSpec::Password {
+                    password,
+                    public_hint: None,
+                }],
+            )
+            .map_err(|error| error.to_string())?;
+            let prefix = encode_prefix(
+                &verified.descriptor,
+                &keyring,
+                &verified.encrypted_metadata,
+                verified.descriptor.ciphertext_length,
+            )
+            .map_err(|error| error.to_string())?;
+            (verified.descriptor, prefix, commitment)
+        } else {
+            let committed = verify_v2_commitment(
+                cipher,
+                &state.content_key,
+                &header.nonce,
+                &commitment,
+                V2CommitmentContext {
+                    paste_id: &header.id,
+                    total_chunks: header.total_chunks,
+                    archive_len: state.manifest.archive_size,
+                    manifest_hash: &state.manifest_hash,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            if committed != summary.archive_hash {
+                return Err("Archive hash does not match authenticated commitment".to_string());
+            }
+            let content_id = random_content_id().map_err(|error| error.to_string())?;
+            let descriptor = CapsuleDescriptor::for_bundle(
+                content_id,
+                header.cipher,
+                header.nonce.clone(),
+                &state.manifest,
+            )
+            .map_err(|error| error.to_string())?;
+            let descriptor_bytes = descriptor.encode().map_err(|error| error.to_string())?;
+            let descriptor_hash = descriptor_hash(&descriptor_bytes);
+            let keyring = build_keyring(
+                &descriptor,
+                &descriptor_hash,
+                &state.content_key,
+                vec![ProtectionSpec::Password {
+                    password,
+                    public_hint: None,
+                }],
+            )
+            .map_err(|error| error.to_string())?;
+            let manifest_bytes =
+                encode_manifest(&state.manifest).map_err(|error| error.to_string())?;
+            let fresh_commitment = seal_capsule_commitment_for_content(
+                &state.content_key,
+                &descriptor,
+                &descriptor_bytes,
+                &header.encrypted_metadata,
+                &manifest_bytes,
+                &summary.archive_hash,
+            )
+            .map_err(|error| error.to_string())?;
+            let prefix = encode_prefix(
+                &descriptor,
+                &keyring,
+                &header.encrypted_metadata,
+                descriptor.ciphertext_length,
+            )
+            .map_err(|error| error.to_string())?;
+            (descriptor, prefix, fresh_commitment)
+        };
+        let id_hex = to_hex(&descriptor.content_id);
+        if save_local {
+            let storage = LocalStorage::open().await?;
+            if storage.read_meta(&id_hex).await.is_ok() {
+                return Err("A capsule with this content ID is already stored locally".to_string());
+            }
+            storage.write_meta(&id_hex, &prefix).await?;
+            let mut writer = match storage.open_payload_writer(&id_hex).await {
+                Ok(writer) => writer,
+                Err(error) => {
+                    let _ = storage.remove_meta(&id_hex).await;
+                    return Err(error);
+                }
+            };
+            for part in &content_parts {
+                if let Err(error) = writer.write(part).await {
+                    writer.abort().await;
+                    let _ = storage.remove_meta(&id_hex).await;
+                    return Err(error);
+                }
+            }
+            if let Err(error) = writer.write(&final_commitment).await {
+                writer.abort().await;
+                let _ = storage.remove_meta(&id_hex).await;
+                return Err(error);
+            }
+            if let Err(error) = writer.finish().await {
+                let _ = storage.remove_meta(&id_hex).await;
+                return Err(error);
+            }
+            popup_ctx
+                .write()
+                .show_success(t!("paste-capsule-saved-local"));
+        } else {
+            let mut parts = vec![prefix];
+            parts.extend(content_parts);
+            parts.push(final_commitment);
+            download_blob_parts(
+                parts,
+                &format!("capsule_{id_hex}.mitsu"),
+                mitsuzo_capsule::CAPSULE_MIME_TYPE,
+            )?;
+            popup_ctx
+                .write()
+                .show_success(t!("paste-capsule-downloaded"));
+        }
+        if header.burn_after_read {
+            let receipt = compute_burn_receipt(&state.content_key);
+            let response = do_xhr_post(
+                &format!("{}/api/paste/{}/burn", BASE_URL, current_id),
+                receipt.to_vec(),
+                |_, _| {},
+            )
+            .await?;
+            if (200..300).contains(&response.status) {
+                burn_after_read.set(true);
+            }
+        }
+        Ok(())
+    }
+    .await;
+    progress.set(None);
+    if let Err(error) = result {
+        popup_ctx
+            .write()
+            .show_error(t!("error-decryption-failed", error: error));
+    }
+}
+
 #[component]
 pub fn paste_view(id: String) -> Element {
     let id = sanitize_id(&id);
@@ -639,6 +941,7 @@ pub fn paste_view(id: String) -> Element {
     let mut new_password_input = use_signal(String::new);
     let mut confirm_password_input = use_signal(String::new);
     let changing_password = use_signal(|| false);
+    let mut capsule_password = use_signal(String::new);
 
     let is_recipient_mode = use_signal(|| false);
     let needs_account_password = use_signal(|| false);
@@ -973,7 +1276,7 @@ pub fn paste_view(id: String) -> Element {
 
             {
                 match &*paste_content.read() {
-                    Some(PasteContent { bytes, data_type, filename, content_type, allow_download, bundle }) => {
+                    Some(PasteContent { bytes, data_type, filename, content_type, allow_download, bundle, capsule: _ }) => {
                         let id = paste_id_state.read().clone();
                         let origin = web_sys::window()
                             .and_then(|w| w.location().origin().ok())
@@ -1304,6 +1607,96 @@ pub fn paste_view(id: String) -> Element {
                 }
             }
 
+            {
+                let capsule_state = paste_content
+                    .read()
+                    .as_ref()
+                    .and_then(|content| {
+                        if content.allow_download {
+                            content.capsule.clone()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(state) = capsule_state {
+                    let current_id = paste_id_state.read().clone();
+                    let state_download = state.clone();
+                    let id_download = current_id.clone();
+                    let mut popup_for_download = popup_ctx;
+                    let id_save = current_id.clone();
+                    let state_save = state;
+                    let mut popup_for_save = popup_ctx;
+                    rsx! {
+                        div {
+                            class: "bg-surface p-6 rounded-lg shadow-lg mt-6",
+                            h2 {
+                                class: "text-xl font-semibold mb-2",
+                                {t!("paste-capsule-title")}
+                            }
+                            p {
+                                class: "text-muted text-sm mb-4",
+                                {t!("paste-capsule-desc")}
+                            }
+                            div {
+                                class: "flex flex-col sm:flex-row gap-2",
+                                input {
+                                    class: "flex-1 p-3 bg-bg text-text rounded-lg border border-border focus:outline-none focus:ring-2 focus:ring-accent",
+                                    id: "paste-capsule-password",
+                                    r#type: "password",
+                                    placeholder: "{t!(\"paste-capsule-password-placeholder\")}",
+                                    value: "{capsule_password}",
+                                    oninput: move |evt| capsule_password.set(evt.value()),
+                                }
+                                button {
+                                    class: "px-4 py-3 bg-accent text-bg font-semibold rounded-lg hover:bg-accent-hover transition-colors",
+                                    id: "paste-download-capsule",
+                                    onclick: move |_| {
+                                        let password = capsule_password.read().clone();
+                                        if password.is_empty() {
+                                            popup_for_download.write().show_error(t!("error-password-empty"));
+                                            return;
+                                        }
+                                        spawn(download_paste_capsule(
+                                            id_download.clone(),
+                                            state_download.clone(),
+                                            password,
+                                            false,
+                                            popup_for_download,
+                                            progress,
+                                            burn_after_read,
+                                        ));
+                                    },
+                                    {t!("paste-download-capsule")}
+                                }
+                                button {
+                                    class: "px-4 py-3 bg-elevated text-text font-semibold rounded-lg border border-border hover:border-accent transition-colors",
+                                    id: "paste-save-local-capsule",
+                                    onclick: move |_| {
+                                        let password = capsule_password.read().clone();
+                                        if password.is_empty() {
+                                            popup_for_save.write().show_error(t!("error-password-empty"));
+                                            return;
+                                        }
+                                        spawn(download_paste_capsule(
+                                            id_save.clone(),
+                                            state_save.clone(),
+                                            password,
+                                            true,
+                                            popup_for_save,
+                                            progress,
+                                            burn_after_read,
+                                        ));
+                                    },
+                                    {t!("paste-save-local-capsule")}
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
+
             {if *can_change_password.read() {
                 rsx! {
                     div {
@@ -1414,16 +1807,11 @@ async fn do_decrypt(
         .is_some_and(|decoded| decoded.mode == PasteAuthMode::Recipient);
     if is_recipient_mode_salt {
         is_recipient_mode.set(true);
-        let Some(paste_kid) = salt_info
+        let paste_kid = salt_info
             .as_ref()
             .and_then(|decoded| decoded.recipient.as_ref())
-            .map(|recipient| recipient.kid)
-        else {
-            progress.set(None);
-            popup_ctx.write().show_error(t!("recipient-auth-failed"));
-            return;
-        };
-        let recipient_key = {
+            .map(|recipient| recipient.kid);
+        let recipient_key = if let Some(paste_kid) = paste_kid {
             // 1. Sender reopening: ephemeral key held for this session.
             let from_ephemeral = ephemerals
                 .read()
@@ -1460,6 +1848,21 @@ async fn do_decrypt(
                         .as_ref()
                         .and_then(|key| key.for_paste(paste_kid))
                 })
+        } else {
+            // Multi-recipient paste: try any unlocked account; the server
+            // verifies the account against the recipient table.
+            account
+                .read()
+                .clone()
+                .map(|a| RecipientKey {
+                    kid: a.kid,
+                    legacy_kid: kid_from_pubkey(&a.pubkey),
+                    scalar: a.scalar,
+                    uses_xwing_account_key: a.kid != kid_from_pubkey(&a.pubkey),
+                    sender_recipient_pub: None,
+                    xwing_shared_secret: None,
+                })
+                .or_else(|| *recipient_session.read())
         };
         let Some(key) = recipient_key else {
             needs_account_password.set(true);
@@ -1919,6 +2322,7 @@ async fn do_decrypt(
                                 content_type: frame_header.content_type,
                                 allow_download: frame_header.allow_download,
                                 bundle: None,
+                                capsule: None,
                             }));
                             progress.set(None);
                         }
@@ -1987,7 +2391,7 @@ async fn do_recipient_decrypt(
     // recipient public key, then present the solved proof on /data directly.
     let challenge_resp = do_xhr_get(
         &format!("{}/api/paste/{}/challenge", BASE_URL, current_id),
-        vec![],
+        vec![("X-Account-Kid".to_string(), to_hex(&key.kid))],
         |_, _| {},
     )
     .await;
@@ -2319,6 +2723,7 @@ async fn do_recipient_decrypt(
                         content_type: frame_header.content_type,
                         allow_download: frame_header.allow_download,
                         bundle: None,
+                        capsule: None,
                     }));
                     progress.set(None);
                 }

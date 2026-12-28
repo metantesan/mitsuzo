@@ -376,3 +376,14 @@ local-export-online = Export to online paste
 local-online-import-title = Import online paste
 local-online-import-desc = Import an online v2 or capsule-backed v3 paste into encrypted local storage without re-encrypting its payload.
 local-import-online = Import to local storage
+
+paste-capsule-title = Capsule file
+paste-capsule-desc = Download this paste as a portable encrypted .mitsu capsule or save it to Mitsuzo Local. The capsule password protects the capsule keyring separately.
+paste-capsule-password-placeholder = Capsule password
+paste-download-capsule = Download .mitsu
+paste-save-local-capsule = Save to Local
+paste-capsule-downloaded = Capsule downloaded as .mitsu
+paste-capsule-saved-local = Capsule saved to Mitsuzo Local
+
+recipient-list-title = Recipients ({ $count })
+recipient-already-selected = Recipient already selected

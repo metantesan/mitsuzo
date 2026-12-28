@@ -14,6 +14,20 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.17.1",
+            date: "2026-12-28",
+            items_en: vec![
+                "Added multi-recipient encrypted pastes to the main creation page: select multiple recipient accounts, encrypt the content key independently to each recipient, authorize each recipient independently on download, and list the paste in every recipient's inbox",
+                "Added capsule export buttons on paste pages: download the decrypted paste as a portable .mitsu capsule protected by a separate capsule password or save it directly to Mitsuzo Local; v3 capsule payloads/commitments are reused unchanged and v2 pastes get a fresh capsule commitment",
+                "Added a multi-recipient envelope storage migration and backend/challenge tests covering per-recipient authorization and isolation of unrelated accounts",
+            ],
+            items_fa: vec![
+                "افزودن Pasteهای رمزنگاری‌شدهٔ چندگیرنده‌ای به صفحهٔ اصلی ساخت: انتخاب چند حساب گیرنده، رمزنگاری مستقل کلید محتوا برای هر گیرنده، احراز هویت مستقل هر گیرنده هنگام دانلود و نمایش Paste در صندوق ورودی همهٔ گیرندگان",
+                "افزودن دکمه‌های برون‌ریزی کپسول در صفحهٔ Paste: دانلود Paste رمزگشایی‌شده به‌صورت کپسول قابل حمل .mitsu با رمز عبور جداگانه یا ذخیرهٔ مستقیم در میتسوزو محلی؛ محتوا و تعهد کپسول‌های v3 بدون تغییر استفاده می‌شود و Pasteهای v2 تعهد کپسول تازه دریافت می‌کنند",
+                "افزودن مهاجرت ذخیره‌سازی پاکت‌های چندگیرنده‌ای و آزمون‌های backend/challenge برای احراز هویت هر گیرنده و جداسازی حساب‌های نامرتبط",
+            ],
+        },
+        Change {
             version: "v0.17.0",
             date: "2026-12-28",
             items_en: vec![
