@@ -3,10 +3,10 @@ use crate::manifest::{
     BundleManifest, CompressionKind, MAX_BLOCK_UNCOMPRESSED_SIZE, validate_manifest,
 };
 use mitsuzo_core::Blake3Hasher;
+use std::io::Read;
 
 /// Default Zstd compression level used for compressible solid blocks.
 pub const ZSTD_LEVEL: i32 = 3;
-use std::io::Read;
 
 /// Compress one solid block according to its manifest policy.
 pub fn compress_block(
@@ -94,6 +94,10 @@ pub struct ExtractedChunk<'a> {
     pub data: &'a [u8],
 }
 
+fn empty_hash() -> Result<[u8; 32], BundleError> {
+    mitsuzo_core::blake3_digest(b"").map_err(BundleError::Integrity)
+}
+
 fn finish_hash(hasher: &mut Option<Blake3Hasher>) -> Result<[u8; 32], BundleError> {
     let mut digest = [0u8; 32];
     match hasher.take() {
@@ -109,15 +113,285 @@ fn finish_hash(hasher: &mut Option<Blake3Hasher>) -> Result<[u8; 32], BundleErro
     }
 }
 
-fn empty_hash() -> Result<[u8; 32], BundleError> {
-    mitsuzo_core::blake3_digest(b"").map_err(BundleError::Integrity)
+/// Incremental archive extractor. Feed decrypted archive bytes at any
+/// boundary; it buffers at most one compressed block, decompresses at most one
+/// 8 MiB solid block at a time, and verifies file and archive hashes.
+pub struct ArchiveExtractor<'m> {
+    manifest: &'m BundleManifest,
+    verify_all: bool,
+    selected_index: Option<usize>,
+    selected_blocks: Vec<bool>,
+    by_block: Vec<Vec<(u32, usize, u64, u32)>>,
+    block_index: usize,
+    block_remaining: usize,
+    compressed: Vec<u8>,
+    archive_hasher: Blake3Hasher,
+    active_hasher: Option<Blake3Hasher>,
+    active_file: usize,
+    verified: Vec<bool>,
+    bytes_processed: u64,
+    empty_digest: [u8; 32],
+    finished: bool,
+}
+
+impl<'m> ArchiveExtractor<'m> {
+    pub fn new(manifest: &'m BundleManifest, only_file: Option<&str>) -> Result<Self, BundleError> {
+        validate_manifest(manifest)?;
+        let selected_index = match only_file {
+            Some(path) => Some(
+                manifest
+                    .files
+                    .iter()
+                    .position(|file| file.path == path)
+                    .ok_or_else(|| {
+                        BundleError::InvalidPath(format!("file {path} is not in bundle"))
+                    })?,
+            ),
+            None => None,
+        };
+        let verify_all = selected_index.is_none();
+        let mut by_block: Vec<Vec<(u32, usize, u64, u32)>> =
+            vec![Vec::new(); manifest.blocks.len()];
+        for (file_index, file) in manifest.files.iter().enumerate() {
+            for extent in &file.extents {
+                by_block[extent.block_index as usize].push((
+                    extent.block_offset,
+                    file_index,
+                    extent.file_offset,
+                    extent.length,
+                ));
+            }
+        }
+        for extents in &mut by_block {
+            extents.sort_unstable_by_key(|(offset, _, _, _)| *offset);
+        }
+        let mut selected_blocks = vec![false; manifest.blocks.len()];
+        if let Some(selected) = selected_index {
+            for extent in &manifest.files[selected].extents {
+                if let Some(slot) = selected_blocks.get_mut(extent.block_index as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        let empty_digest = empty_hash()?;
+        let mut verified = vec![false; manifest.files.len()];
+        for (index, file) in manifest.files.iter().enumerate() {
+            if !verify_all && selected_index != Some(index) {
+                continue;
+            }
+            if file.size == 0 {
+                if file.hash != empty_digest {
+                    return Err(BundleError::Integrity(format!(
+                        "empty file {} hash mismatch",
+                        file.path
+                    )));
+                }
+                verified[index] = true;
+            }
+        }
+        let block_remaining = manifest
+            .blocks
+            .first()
+            .map_or(0, |block| block.compressed_size as usize);
+        Ok(Self {
+            manifest,
+            verify_all,
+            selected_index,
+            selected_blocks,
+            by_block,
+            block_index: 0,
+            block_remaining,
+            compressed: Vec::with_capacity(block_remaining.min(8 * 1024 * 1024)),
+            archive_hasher: Blake3Hasher::new(),
+            active_hasher: None,
+            active_file: 0,
+            verified,
+            bytes_processed: 0,
+            empty_digest,
+            finished: false,
+        })
+    }
+
+    pub fn feed<F>(&mut self, archive_bytes: &[u8], on_chunk: &mut F) -> Result<(), BundleError>
+    where
+        F: FnMut(ExtractedChunk<'_>) -> Result<(), BundleError>,
+    {
+        if self.finished {
+            return Err(BundleError::InvalidManifest(
+                "archive extractor is already finished".to_string(),
+            ));
+        }
+        if !archive_bytes.is_empty() {
+            self.archive_hasher
+                .absorb(archive_bytes)
+                .map_err(|error| BundleError::Integrity(error.to_string()))?;
+            self.bytes_processed = self
+                .bytes_processed
+                .checked_add(archive_bytes.len() as u64)
+                .ok_or_else(|| BundleError::TooLarge("archive byte count overflow".to_string()))?;
+        }
+        let mut remaining = archive_bytes;
+        while !remaining.is_empty() {
+            if self.block_index >= self.manifest.blocks.len() {
+                return Err(BundleError::InvalidBlock(
+                    "archive contains trailing bytes".to_string(),
+                ));
+            }
+            let take = self.block_remaining.min(remaining.len());
+            self.compressed.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            self.block_remaining -= take;
+            if self.block_remaining == 0 {
+                self.process_block(on_chunk)?;
+                self.block_index += 1;
+                self.block_remaining = self
+                    .manifest
+                    .blocks
+                    .get(self.block_index)
+                    .map_or(0, |block| block.compressed_size as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_block<F>(&mut self, on_chunk: &mut F) -> Result<(), BundleError>
+    where
+        F: FnMut(ExtractedChunk<'_>) -> Result<(), BundleError>,
+    {
+        let block_index = self.block_index;
+        let block = &self.manifest.blocks[block_index];
+        let needs_block = self.verify_all || self.selected_blocks[block_index];
+        let compressed = std::mem::take(&mut self.compressed);
+        let result = (|| -> Result<(), BundleError> {
+            if !needs_block {
+                return Ok(());
+            }
+            let raw = decompress_block(&compressed, block.compression, block.uncompressed_size)?;
+            let extents = std::mem::take(&mut self.by_block[block_index]);
+            for (block_offset, file_index, file_offset, length) in extents {
+                if let Some(selected) = self.selected_index
+                    && file_index != selected
+                {
+                    continue;
+                }
+                let start = block_offset as usize;
+                let end = start + length as usize;
+                let slice = raw.get(start..end).ok_or_else(|| {
+                    BundleError::InvalidBlock("extent exceeds decompressed block".to_string())
+                })?;
+                if self.active_hasher.is_none() || self.active_file != file_index {
+                    if self.active_hasher.is_some() {
+                        let digest = finish_hash(&mut self.active_hasher)?;
+                        if self.manifest.files[self.active_file].hash != digest {
+                            return Err(BundleError::Integrity(format!(
+                                "file {} hash mismatch",
+                                self.manifest.files[self.active_file].path
+                            )));
+                        }
+                        self.verified[self.active_file] = true;
+                    }
+                    if self.verify_all {
+                        for skipped in 0..file_index {
+                            if !self.verified[skipped] {
+                                return Err(BundleError::InvalidManifest(format!(
+                                    "file {} is missing from the archive",
+                                    self.manifest.files[skipped].path
+                                )));
+                            }
+                        }
+                    }
+                    self.active_file = file_index;
+                    self.active_hasher = Some(Blake3Hasher::new());
+                }
+                self.active_hasher
+                    .as_mut()
+                    .expect("active hasher exists")
+                    .absorb(slice)
+                    .map_err(|error| BundleError::Integrity(error.to_string()))?;
+                on_chunk(ExtractedChunk {
+                    file_index,
+                    file_offset,
+                    data: slice,
+                })?;
+            }
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.compressed = compressed;
+            self.compressed.clear();
+        }
+        result
+    }
+
+    pub fn finish(mut self) -> Result<ExtractionSummary, BundleError> {
+        if self.finished {
+            return Err(BundleError::InvalidManifest(
+                "archive extractor is already finished".to_string(),
+            ));
+        }
+        if self.block_index != self.manifest.blocks.len()
+            || self.block_remaining != 0
+            || !self.compressed.is_empty()
+        {
+            return Err(BundleError::Io("archive stream is truncated".to_string()));
+        }
+        if self.active_hasher.is_some() {
+            let digest = finish_hash(&mut self.active_hasher)?;
+            if self.verify_all || self.selected_index == Some(self.active_file) {
+                if self.manifest.files[self.active_file].hash != digest {
+                    return Err(BundleError::Integrity(format!(
+                        "file {} hash mismatch",
+                        self.manifest.files[self.active_file].path
+                    )));
+                }
+                self.verified[self.active_file] = true;
+            }
+        }
+        if self.verify_all {
+            for (index, file) in self.manifest.files.iter().enumerate() {
+                if !self.verified[index] {
+                    if file.size != 0 {
+                        return Err(BundleError::Integrity(format!(
+                            "file {} was not verified",
+                            file.path
+                        )));
+                    }
+                    if file.hash != self.empty_digest {
+                        return Err(BundleError::Integrity(format!(
+                            "empty file {} hash mismatch",
+                            file.path
+                        )));
+                    }
+                    self.verified[index] = true;
+                }
+            }
+        } else if let Some(selected) = self.selected_index
+            && !self.verified[selected]
+        {
+            return Err(BundleError::Integrity(format!(
+                "file {} was not verified",
+                self.manifest.files[selected].path
+            )));
+        }
+        let mut archive_hash = [0u8; 32];
+        self.archive_hasher
+            .squeeze(&mut archive_hash)
+            .map_err(|error| BundleError::Integrity(error.to_string()))?;
+        self.finished = true;
+        let files_verified = if self.verify_all {
+            self.manifest.files.len()
+        } else {
+            usize::from(self.selected_index.is_some())
+        };
+        Ok(ExtractionSummary {
+            archive_hash,
+            files_verified,
+            bytes_processed: self.bytes_processed,
+        })
+    }
 }
 
 /// Stream-extract a validated manifest from a plaintext archive reader.
-///
-/// `only_file` restricts delivered chunks to one path; other blocks are still
-/// authenticated into the archive hash but are not decompressed. Bounded
-/// memory: at most one 8 MiB solid block is decompressed at a time.
 pub fn extract_archive_stream<R, F>(
     manifest: &BundleManifest,
     mut reader: R,
@@ -128,174 +402,16 @@ where
     R: Read,
     F: FnMut(ExtractedChunk<'_>) -> Result<(), BundleError>,
 {
-    validate_manifest(manifest)?;
-    let selected_index = match only_file {
-        Some(path) => {
-            let index = manifest
-                .files
-                .iter()
-                .position(|file| file.path == path)
-                .ok_or_else(|| BundleError::InvalidPath(format!("file {path} is not in bundle")))?;
-            Some(index)
+    let mut extractor = ArchiveExtractor::new(manifest, only_file)?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
         }
-        None => None,
-    };
-
-    // Extents grouped by block, sorted by block offset (validated already).
-    let mut by_block: Vec<Vec<(u32, usize, u64, u32)>> = vec![Vec::new(); manifest.blocks.len()];
-    for (file_index, file) in manifest.files.iter().enumerate() {
-        for extent in &file.extents {
-            by_block[extent.block_index as usize].push((
-                extent.block_offset,
-                file_index,
-                extent.file_offset,
-                extent.length,
-            ));
-        }
+        extractor.feed(&buffer[..read], &mut on_chunk)?;
     }
-    for extents in &mut by_block {
-        extents.sort_unstable_by_key(|(offset, _, _, _)| *offset);
-    }
-
-    let mut archive_hasher = Blake3Hasher::new();
-    let mut active_hasher: Option<Blake3Hasher> = None;
-    let mut active_file = 0usize;
-    let mut verified = vec![false; manifest.files.len()];
-    let mut bytes_processed = 0u64;
-    let empty_digest = empty_hash()?;
-
-    let verify_all = selected_index.is_none();
-    for (index, file) in manifest.files.iter().enumerate() {
-        if !verify_all && selected_index != Some(index) {
-            continue;
-        }
-        if file.size == 0 {
-            if file.hash != empty_digest {
-                return Err(BundleError::Integrity(format!(
-                    "empty file {} hash mismatch",
-                    file.path
-                )));
-            }
-            verified[index] = true;
-        }
-    }
-
-    for (block_index, block) in manifest.blocks.iter().enumerate() {
-        let mut compressed = vec![0u8; block.compressed_size as usize];
-        reader.read_exact(&mut compressed).map_err(|error| {
-            BundleError::Io(format!("block {block_index} read failed: {error}"))
-        })?;
-        archive_hasher
-            .absorb(&compressed)
-            .map_err(|error| BundleError::Integrity(error.to_string()))?;
-        bytes_processed = bytes_processed
-            .checked_add(compressed.len() as u64)
-            .ok_or_else(|| BundleError::TooLarge("archive byte count overflow".to_string()))?;
-
-        let needs_block = verify_all
-            || selected_index.is_some_and(|selected| {
-                manifest.files[selected]
-                    .extents
-                    .iter()
-                    .any(|extent| extent.block_index as usize == block_index)
-            });
-        if !needs_block {
-            continue;
-        }
-        let raw = decompress_block(&compressed, block.compression, block.uncompressed_size)?;
-        for (block_offset, file_index, file_offset, length) in &by_block[block_index] {
-            if let Some(selected) = selected_index
-                && *file_index != selected
-            {
-                continue;
-            }
-            let start = *block_offset as usize;
-            let end = start + *length as usize;
-            let slice = raw.get(start..end).ok_or_else(|| {
-                BundleError::InvalidBlock("extent exceeds decompressed block".to_string())
-            })?;
-            if active_hasher.is_none() || active_file != *file_index {
-                if active_hasher.is_some() {
-                    let digest = finish_hash(&mut active_hasher)?;
-                    if manifest.files[active_file].hash != digest {
-                        return Err(BundleError::Integrity(format!(
-                            "file {} hash mismatch",
-                            manifest.files[active_file].path
-                        )));
-                    }
-                    verified[active_file] = true;
-                }
-                if verify_all {
-                    for skipped in 0..*file_index {
-                        if !verified[skipped] {
-                            return Err(BundleError::InvalidManifest(format!(
-                                "file {} is missing from the archive",
-                                manifest.files[skipped].path
-                            )));
-                        }
-                    }
-                }
-                active_file = *file_index;
-                active_hasher = Some(Blake3Hasher::new());
-            }
-            active_hasher
-                .as_mut()
-                .expect("active hasher exists")
-                .absorb(slice)
-                .map_err(|error| BundleError::Integrity(error.to_string()))?;
-            on_chunk(ExtractedChunk {
-                file_index: *file_index,
-                file_offset: *file_offset,
-                data: slice,
-            })?;
-        }
-    }
-
-    if active_hasher.is_some() {
-        let digest = finish_hash(&mut active_hasher)?;
-        if verify_all || selected_index == Some(active_file) {
-            if manifest.files[active_file].hash != digest {
-                return Err(BundleError::Integrity(format!(
-                    "file {} hash mismatch",
-                    manifest.files[active_file].path
-                )));
-            }
-            verified[active_file] = true;
-        }
-    }
-    if verify_all {
-        for (index, file) in manifest.files.iter().enumerate() {
-            if !verified[index] {
-                return Err(BundleError::Integrity(format!(
-                    "file {} was not verified",
-                    file.path
-                )));
-            }
-        }
-    } else if let Some(selected) = selected_index
-        && !verified[selected]
-    {
-        return Err(BundleError::Integrity(format!(
-            "file {} was not verified",
-            manifest.files[selected].path
-        )));
-    }
-
-    let mut archive_hash = [0u8; 32];
-    archive_hasher
-        .squeeze(&mut archive_hash)
-        .map_err(|error| BundleError::Integrity(error.to_string()))?;
-    let files_verified = if verify_all { manifest.files.len() } else { 1 };
-    let verified_count = verified.iter().filter(|value| **value).count();
-    Ok(ExtractionSummary {
-        archive_hash,
-        files_verified: verified_count.max(if selected_index.is_some() {
-            files_verified.min(verified_count)
-        } else {
-            0
-        }),
-        bytes_processed,
-    })
+    extractor.finish()
 }
 
 /// Verify a complete archive stream and every file hash without delivering

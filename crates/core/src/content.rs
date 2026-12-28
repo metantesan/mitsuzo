@@ -8,13 +8,14 @@ pub fn generate_content_key() -> Result<[u8; 32], String> {
 use crate::EncryptionSetup;
 use crate::password::{generate_salt, hkdf_expand_sha256};
 use crate::{
-    CHUNK_SIZE, chacha, compute_password_hash, decrypt_chunk_into, decrypt_with_key_into,
-    derive_keys, encrypt_chunk_into, wrap_content_key,
+    chacha, compute_password_hash, decrypt_chunk_into, decrypt_with_key_into, derive_keys,
+    encrypt_chunk_into, wrap_content_key,
 };
 use orion::hazardous::hash::blake3::Blake3;
 use zeroize::Zeroize;
 
-const FULL_CHUNK_CIPHER_LEN: usize = CHUNK_SIZE + 16;
+pub const CHUNK_SIZE: usize = 65536;
+const FULL_CHUNK_CIPHER_LEN: usize = crate::CHUNK_SIZE + 16;
 const FILE_COMMITMENT_MAGIC: &[u8; 8] = b"MITSU3E1";
 
 pub fn blake3_digest(data: &[u8]) -> Result<[u8; 32], String> {

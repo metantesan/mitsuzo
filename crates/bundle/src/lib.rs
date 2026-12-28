@@ -10,8 +10,8 @@ mod manifest;
 mod plan;
 
 pub use archive::{
-    ExtractedChunk, ExtractionSummary, ZSTD_LEVEL, compress_block, decompress_block,
-    extract_archive_stream, verify_archive_stream,
+    ArchiveExtractor, ExtractedChunk, ExtractionSummary, ZSTD_LEVEL, compress_block,
+    decompress_block, extract_archive_stream, verify_archive_stream,
 };
 pub use error::BundleError;
 pub use manifest::{

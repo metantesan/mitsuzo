@@ -4,6 +4,7 @@ mod cipher;
 mod content;
 mod metadata;
 mod password;
+mod stream;
 mod xchacha;
 mod xwing;
 mod xwing_recipient;
@@ -23,6 +24,7 @@ pub use metadata::{
 pub use orion::hazardous::hash::blake3::Blake3 as Blake3Hasher;
 pub use password::{EncryptionSetup, compute_password_hash, get_argon2_params};
 pub(crate) use password::{generate_salt, hkdf_expand_sha256, hmac_sha256};
+pub use stream::{ContentStreamDecoder, ContentStreamEncoder};
 pub use xchacha::{
     decrypt_xchacha_chunk_into, derive_xchacha_chunk_nonce, encrypt_xchacha_chunk_into,
 };
@@ -36,6 +38,5 @@ pub use xwing_recipient::{
     open_content_key_for_xwing_shared, seal_content_key_for_xwing,
 };
 
-const CHUNK_SIZE: usize = 65536;
 #[cfg(test)]
 mod tests;

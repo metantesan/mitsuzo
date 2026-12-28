@@ -36,11 +36,14 @@ fn build_archive(
             raw.extend_from_slice(&read_segment(files, segment));
         }
         assert_eq!(raw.len(), block.uncompressed_size as usize);
-        let compressed = compress_block(&raw, block.compression, block.uncompressed_size).unwrap();
+        let compressed = compress_block(&raw, block.compression, block.uncompressed_size)
+            .expect("compress block");
         compressed_sizes.push(compressed.len() as u32);
         archive.extend_from_slice(&compressed);
     }
-    let manifest = plan.build_manifest(hashes, &compressed_sizes).unwrap();
+    let manifest = plan
+        .build_manifest(hashes, &compressed_sizes)
+        .expect("build manifest");
     (manifest, archive)
 }
 
@@ -361,4 +364,44 @@ fn zstd_decompression_enforces_manifest_bounds() {
 fn manifest_round_trip_detects_arbitrary_bytes() {
     assert!(decode_manifest(&[]).is_err());
     assert!(decode_manifest(&[0xff; 7]).is_err());
+}
+
+#[test]
+fn archive_extractor_accepts_arbitrary_feed_boundaries_and_rejects_extra_bytes() {
+    use mitsuzo_bundle::ArchiveExtractor;
+    let data = vec![9u8; 300_000];
+    let (file, bytes) = input("docs/stream.bin", &data, "application/octet-stream");
+    let plan = BundlePlan::plan(BundleKind::Files, vec![file], Vec::new()).unwrap();
+    let (manifest, archive) = build_archive(
+        &plan,
+        &[bytes],
+        &[mitsuzo_core::blake3_digest(&data).unwrap()],
+    );
+    let mut extractor = ArchiveExtractor::new(&manifest, Some("docs/stream.bin")).unwrap();
+    let mut out = Vec::new();
+    for chunk in archive.chunks(137) {
+        extractor
+            .feed(chunk, &mut |piece| {
+                out.extend_from_slice(piece.data);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let summary = extractor.finish().unwrap();
+    assert_eq!(out, data);
+    assert_eq!(summary.files_verified, 1);
+    assert_eq!(summary.bytes_processed, archive.len() as u64);
+
+    let mut truncated = ArchiveExtractor::new(&manifest, None).unwrap();
+    assert!(
+        truncated
+            .feed(&archive[..archive.len() - 1], &mut |_| Ok(()))
+            .is_ok()
+    );
+    assert!(truncated.finish().is_err());
+
+    let mut extra = ArchiveExtractor::new(&manifest, None).unwrap();
+    let mut with_extra = archive.clone();
+    with_extra.extend_from_slice(b"extra");
+    assert!(extra.feed(&with_extra, &mut |_| Ok(())).is_err());
 }

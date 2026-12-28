@@ -84,7 +84,7 @@ fn v2_request(ciphertext_size: u64) -> CreatePasteV2Request {
         xwing_ciphertext: None,
         total_chunks: 1,
         ciphertext_size,
-        encrypted_metadata: encrypt_metadata(&CEK, b"opaque encrypted manifest").unwrap(),
+        encrypted_metadata: encrypt_metadata(&CEK, b"opaque encrypted manifest").expect("test"),
     }
 }
 
@@ -211,7 +211,8 @@ async fn v2_encrypted_metadata_paste_round_trips_and_hides_file_metadata() {
             assert_eq!(header.encrypted_metadata, request_body.encrypted_metadata);
             assert!(header.key.is_some());
             assert_eq!(body_ct, ciphertext.as_slice());
-            let opened = mitsuzo_core::decrypt_metadata(&CEK, &header.encrypted_metadata).unwrap();
+            let opened =
+                mitsuzo_core::decrypt_metadata(&CEK, &header.encrypted_metadata).expect("test");
             assert_eq!(opened, b"opaque encrypted manifest");
         }
         VersionedPasteFrame::Legacy { .. } => panic!("expected v2 frame"),
@@ -247,7 +248,7 @@ async fn v2_rejects_malformed_requests() {
     zero_chunks.total_chunks = 0;
     cases.push(zero_chunks);
     let mut short_payload = v2_request(v2_commitment_ciphertext_len(6) as u64);
-    short_payload.encrypted_metadata = encrypt_metadata(&CEK, b"x").unwrap();
+    short_payload.encrypted_metadata = encrypt_metadata(&CEK, b"x").expect("test");
     cases.push(short_payload);
     let mut bad_nonce = v2_request(valid_size);
     bad_nonce.nonce = vec![0; 12];
@@ -260,7 +261,7 @@ async fn v2_rejects_malformed_requests() {
     cases.push(missing_tries);
     // Ciphertext size inconsistent with the declared chunk count.
     let mut bad_chunk_math = v2_request(valid_ciphertext_size(65537, 1));
-    bad_chunk_math.encrypted_metadata = encrypt_metadata(&CEK, b"x").unwrap();
+    bad_chunk_math.encrypted_metadata = encrypt_metadata(&CEK, b"x").expect("test");
     cases.push(bad_chunk_math);
 
     for (index, case) in cases.into_iter().enumerate() {
