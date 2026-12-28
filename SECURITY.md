@@ -31,10 +31,13 @@ Please allow time for investigation and a fix before public disclosure.
 
 ## Threat model
 
-Mitsuzo is intended to protect paste plaintext from the storage server and its
-database backups. The browser or CLI encrypts content before upload, and the
-server receives ciphertext plus the metadata needed to serve, expire, and
-rate-limit a paste.
+Mitsuzo is intended to protect paste plaintext and file metadata (names, MIME
+types, directory paths, and bundle manifests) from the storage server and its
+database backups. The browser or CLI encrypts content and metadata before
+upload, and the server receives ciphertext plus only the minimal delivery,
+auth, expiry, size, and storage state needed to serve, expire, and rate-limit
+a paste. Legacy pastes created before v0.16 may still contain plaintext file
+metadata.
 
 Mitsuzo does not protect against:
 

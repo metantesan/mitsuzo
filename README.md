@@ -2,9 +2,12 @@
 
 **Send it once. Keep the plaintext yours.**
 
-> **Hybrid post-quantum recipient encryption:** New pastes sent to an account
-> use X-Wing (ML-KEM-768 + X25519) to protect the content key. Password pastes
-> do not use post-quantum key exchange, and account sign-in still uses X25519.
+> **Encrypted bundles and metadata (v0.16):** New pastes encrypt file names,
+> MIME types, directory paths, and manifests client-side. Multi-file bundles
+> use independent 8 MiB solid blocks with optional Zstd compression and remain
+> readable alongside legacy pastes. Hybrid post-quantum recipient encryption
+> uses X-Wing (ML-KEM-768 + X25519); password pastes use Argon2id envelopes,
+> and account sign-in still uses X25519.
 
 Mitsuzo is an open-source, self-hostable handoff for secrets and short-lived
 files. It encrypts in the browser or CLI before anything is uploaded, so the
@@ -64,16 +67,20 @@ protection for every feature or every key exchange in the application.
 
 | Stored by the server | Kept on your device |
 | --- | --- |
-| Ciphertext and delivery metadata | Plaintext and password |
-| Expiry and access-limit state | Encryption keys |
-| Minimum data needed to serve the link | Browser/CLI decryption step |
+| Ciphertext and opaque encrypted metadata | Plaintext, file names, MIME types, paths, and manifests |
+| Expiry, try limits, auth envelopes, and sizes | Password and encryption keys |
+| Minimum data needed to serve the link | Browser/CLI encryption and decryption |
 
 ## Highlights
 
 - Hybrid X-Wing recipient key exchange (ML-KEM-768 + X25519) for new account-addressed pastes
 - XChaCha20-Poly1305 content encryption by default; ChaCha20-Poly1305 is selectable
 - Argon2id password key derivation and envelope encryption for password pastes
-- Chunked encryption and upload for files up to 1 GiB
+- Encrypted metadata for all new pastes: filenames, MIME types, content types, and directory paths stay client-side
+- Encrypted multi-file bundles with nested directories, authenticated file hashes, block indexes, and extents
+- Independent 8 MiB solid blocks with optional Zstd compression; already-compressed media and archives are stored without recompression
+- Bounded-memory streaming across 8 MiB bundle blocks, 64 KiB content-encryption chunks, and 16 MiB transport chunks
+- Directory tree browsing, individual file downloads, and whole-bundle export in the web app and CLI
 - TTL expiry, try-count limits, and authenticated deletion receipts. Once a receipt is accepted, new downloads are blocked. Downloads already open may finish.
 - Zero-knowledge accounts derived from a BIP39 seed phrase, with X-Wing public keys defining new account IDs
 - Browser UI, Rust CLI, Docker image, browser encryption benchmark, and English/Persian localization
@@ -137,7 +144,11 @@ macOS Apple Silicon, Windows x86_64, and Windows ARM64. Every release includes
 echo "secret message" | mitsuzo create
 echo "secret message" | mitsuzo create --cipher chacha
 mitsuzo create --file document.pdf
+mitsuzo create --file docs --file photo.jpg
 mitsuzo create --cipher chacha --file document.pdf
+mitsuzo get 123456 --list
+mitsuzo get 123456 --file docs/readme.txt --output -
+mitsuzo get 123456 --output ./extracted-bundle
 mitsuzo get 123456 --output decrypted.pdf
 mitsuzo passwd 123456
 mitsuzo account register --name alice
@@ -165,20 +176,25 @@ base_url: https://mitsuzo.metantesan.com
    uses; a derived key wraps the content key.
 3. In recipient mode, X-Wing (ML-KEM-768 + X25519) establishes a shared secret
    and HKDF derives the key that wraps the content key.
-4. Only ciphertext and the metadata needed to deliver and enforce paste
-   settings are uploaded.
-
-New pastes use the explicitly marked BLAKE3 format. The client incrementally
-hashes plaintext chunks as it encrypts them, then stores the 32-byte digest in
-an encrypted EOF commitment under the content key. The commitment also binds
-the paste ID, protocol version, chunk count, plaintext length, and delivery
-metadata. Readers verify the commitment and recompute the digest from decrypted
-chunks before exposing plaintext. New clients can still read older formats,
-which predate this EOF commitment and cannot provide equivalent truncation
-detection.
+4. New pastes use protocol v2. Filenames, MIME types, content types, directory
+   paths, file hashes, sizes, extents, and bundle manifests are serialized and
+   encrypted with XChaCha20-Poly1305 under a dedicated metadata key derived
+   from the content key via HKDF domain separation. The server stores the
+   opaque metadata blob plus only the delivery, auth, expiry, size, and
+   lifecycle state needed to serve the paste.
+5. Bundle contents are packed into independent solid blocks of at most 8 MiB
+   uncompressed. Each block can use Zstd compression (skipped for already
+   compressed media/archive formats). Blocks are split/streamed into 64 KiB
+   AEAD content chunks, which are independent of the 16 MiB transport chunks.
+   Decompression is bounded by the authenticated manifest size, and paths,
+   offsets, block indexes, and file hashes are validated before output.
+6. A v2 end-of-stream commitment under the content key binds the paste ID,
+   archive length, chunk count, manifest hash, and compressed archive hash.
+   File hashes inside the manifest bind each extracted file. Legacy pastes
+   retain their existing BLAKE3/EOF and pre-commitment decoding paths.
 
 Changing a password re-wraps the content key; it does not encrypt or upload the
-paste body again.
+paste body or encrypted metadata again.
 
 The server cannot recover plaintext from stored ciphertext alone. This does
 not protect against a compromised client, a compromised device, or a server
@@ -241,9 +257,10 @@ See the in-app self-hosting guide for configuration and the
 crates/backend    Axum HTTP server, rate limiting, storage, and API
 crates/frontend   Dioxus WebAssembly client
 crates/cli        Rust command-line client
-crates/types      Shared request and response types
-crates/core       Cryptographic, key-management, framing, and metadata encryption primitives
-crates/migration  Database migrations
+crates/types      Versioned wire protocol and shared request/response types
+crates/core       Crypto, key management, auth primitives, content framing, integrity, metadata encryption
+crates/bundle     Bundle manifests, file extents, block indexing, streaming compression/decompression
+crates/migration  Database schema and migrations
 ```
 
 ## Contributing and security
