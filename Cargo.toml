@@ -18,21 +18,37 @@ edition = "2024"
 repository = "https://github.com/metantesan/mitsuzo"
 
 [workspace.dependencies]
+# Internal workspace crates
 mitsuzo-types = { path = "crates/types" }
 mitsuzo-core = { path = "crates/core" }
 mitsuzo-bundle = { path = "crates/bundle" }
 
-base64 = "0.23"
-bitcode = { version = "0.6.7", features = ["serde"] }
+# Cryptography, key management, and encoding
 orion = "0.18"
+zeroize = { version = "1", features = ["zeroize_derive"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
+bip39 = { version = "3", default-features = false, features = ["std"] }
+
+# Serialization and wire encoding
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9.34"
+bitcode = { version = "0.6.7", features = ["serde"] }
+base64 = "0.23"
+bytes = "1"
+uuid = { version = "1", features = ["v7"] }
+
+# Compression and bundle handling
+zstd = { version = "0.14", default-features = false }
+mime_guess = "2"
+
+# Browser / WASM frontend
 dioxus = { version = "0.7", features = ["router", "web"] }
-log = "0.4"
-wasm-logger = "0.2.0"
+dioxus-i18n = "0.6"
+unic-langid = { version = "0.9", features = ["macros"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "Blob",
     "File",
@@ -56,39 +72,36 @@ web-sys = { version = "0.3", features = [
     "ReadableStreamReadResult",
 ] }
 gloo-file = { version = "0.4.0", features = ["futures"] }
-futures = "0.3"
-wasm-bindgen-futures = "0.4"
-dioxus-i18n = "0.6"
-unic-langid = { version = "0.9", features = ["macros"] }
+wasm-logger = "0.2.0"
+log = "0.4"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
-clap = { version = "4", features = ["derive"] }
-dirs = "7.0.0"
-reqwest = { version = "0.13", features = ["stream"] }
-rpassword = "7.5.4"
-serde_yaml = "0.9.34"
+# Async runtime, networking, and HTTP
+futures = "0.3"
 tokio = { version = "1", features = ["full"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-rand = "0.10"
+async-trait = "0.1"
+reqwest = { version = "0.13", features = ["stream"] }
 axum = "0.8"
 tower-http = { version = "0.7", features = ["cors"] }
+
+# Backend persistence and migrations
 sea-orm = { version = "2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 sea-orm-migration = { version = "2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
-async-trait = "0.1"
-zeroize = { version = "1", features = ["zeroize_derive"] }
-eyre = "0.6"
-color-eyre = "0.6"
+include_dir = "0.7.4"
+rand = "0.10"
 
+# CLI and user-facing output
+clap = { version = "4", features = ["derive"] }
+rpassword = "8"
+dirs = "7.0.0"
 indicatif = "0.18.6"
 colored = "3.0.0"
 
-bip39 = { version = "3", default-features = false, features = ["std"] }
-qrcode = { version = "0.15", default-features = false, features = ["svg"] }
-include_dir = "0.7.4"
-mime_guess = "2"
-bytes = "1"
-zstd = { version = "0.13", default-features = false }
-uuid = { version = "1", features = ["v7"] }
+# Logging and error reporting
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+eyre = "0.6"
+color-eyre = "0.6"
 
 [profile.release]
 opt-level = "z"
