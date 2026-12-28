@@ -6,12 +6,13 @@ members = [
     "crates/types",
     "crates/core",
     "crates/bundle",
+    "crates/capsule",
     "crates/migration",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.16.2"
+version = "0.17.0"
 license = "BSD-3-Clause"
 authors = ["hikari <me@metantesan.com>"]
 edition = "2024"
@@ -22,6 +23,7 @@ repository = "https://github.com/metantesan/mitsuzo"
 mitsuzo-types = { path = "crates/types" }
 mitsuzo-core = { path = "crates/core" }
 mitsuzo-bundle = { path = "crates/bundle" }
+mitsuzo-capsule = { path = "crates/capsule" }
 
 # Cryptography, key management, and encoding
 orion = "0.18"

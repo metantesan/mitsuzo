@@ -1,0 +1,14 @@
+# Mitsuzo encrypted capsule (.mitsu) libmagic definition.
+# Use with: file -m packaging/libmagic/mitsuzo capsule.mitsu
+# Or install into the system magic database so `file` detects capsules directly.
+0	string		MITSUCAP	Mitsuzo encrypted capsule
+!:mime	application/vnd.mitsuzo.capsule
+!:ext	mitsu
+>8	leshort		1	\b, format version 1
+>8	leshort		>1	\b, unsupported format version %d
+>8	leshort		0	\b, format version 0
+>10	leshort		0	\b, flags 0
+>10	leshort		>0	\b, reserved flags 0x%x
+>12	lelong		x	\b, envelope %d bytes
+>16	lequad		x	\b, metadata %lld bytes
+>24	lequad		x	\b, payload %lld bytes

@@ -1,0 +1,21 @@
+[package]
+name = "mitsuzo-capsule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+bitcode.workspace = true
+getrandom.workspace = true
+mitsuzo-bundle = { workspace = true }
+mitsuzo-core = { workspace = true }
+mitsuzo-types = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
