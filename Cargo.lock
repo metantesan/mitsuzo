@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "backend"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -768,7 +768,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "base64 0.23.1",
  "bip39",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-bundle"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "bitcode",
  "mitsuzo-core",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-capsule"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "base64 0.23.1",
  "bitcode",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-core"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "getrandom 0.4.4",
  "mitsuzo-types",
@@ -3221,7 +3221,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-frontend"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "base64 0.23.1",
  "bip39",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-migration"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "async-trait",
  "sea-orm",
@@ -3261,7 +3261,7 @@ dependencies = [
 
 [[package]]
 name = "mitsuzo-types"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "bitcode",
  "serde",

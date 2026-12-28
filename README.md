@@ -8,8 +8,10 @@
 > metadata and payloads, and final commitments. The web app's `/local` mode can
 > create, open, browse, extract, and manage capsules entirely offline with a
 > versioned service-worker cache and local encrypted OPFS storage. Online v3
-> pasta interop preserves legacy v2 commitments and never re-encrypts capsule
-> payloads. Encrypted bundles and metadata from v0.16 remain readable.
+> paste interop preserves legacy v2 commitments and never re-encrypts capsule
+> payloads. Online pastes can be addressed to multiple recipient accounts from
+> the main page and exported from the paste page as `.mitsu` capsules or saved
+> to local storage. Encrypted bundles and metadata from v0.16 remain readable.
 
 Mitsuzo is an open-source, self-hostable handoff for secrets and short-lived
 files. It encrypts in the browser or CLI before anything is uploaded, so the
@@ -85,7 +87,9 @@ protection for every feature or every key exchange in the application.
 - Directory tree browsing, individual file downloads, and whole-bundle export in the web app and CLI
 - TTL expiry, try-count limits, and authenticated deletion receipts. Once a receipt is accepted, new downloads are blocked. Downloads already open may finish.
 - Zero-knowledge accounts derived from a BIP39 seed phrase, with X-Wing public keys defining new account IDs
+- Multi-recipient online pastes from the main page, with independent X-Wing envelopes, per-recipient authentication, and shared inbox delivery
 - Portable `.mitsu` capsules with independent content IDs, authenticated keyrings, and final commitments
+- Paste-page export to a downloaded `.mitsu` capsule or direct Mitsuzo Local storage
 - Password, X-Wing recipient, and recipient-plus-password key slots; add recipients or rotate key protection without re-encrypting content
 - Mitsuzo Local PWA: offline capsule creation, opening, tree browsing, extraction, key management, and recipient public-key import/export
 - Versioned service-worker precaching, OPFS local encrypted storage with Cache Storage fallback, quota handling, and explicit offline-readiness status
