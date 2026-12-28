@@ -2,6 +2,7 @@ mod account;
 mod chacha;
 mod cipher;
 mod content;
+mod crypto;
 mod metadata;
 mod password;
 mod stream;
@@ -18,6 +19,9 @@ pub use cipher::{
 };
 pub use content::generate_content_key;
 pub use content::*;
+pub use crypto::{
+    constant_time_eq, derive_dual_key, derive_subkey, hmac_sha256_auth, xchacha_open, xchacha_seal,
+};
 pub use metadata::{
     MAX_ENCRYPTED_METADATA_LEN, decrypt_metadata, derive_metadata_key, encrypt_metadata,
 };
