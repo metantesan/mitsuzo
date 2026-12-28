@@ -4,7 +4,9 @@ use crate::account::{
     RecipientEphemeral, RecipientTarget, fetch_xwing_public_key, use_recipient_ephemerals,
     use_recipient_target,
 };
-use crate::bundle_web::{BundleInput, WebFile, build_compressed_block, prepare_bundle};
+use crate::bundle_web::{
+    BundleInput, WebFile, build_compressed_block, prepare_bundle_with_progress,
+};
 use crate::components::{PopupContext, QrCode};
 use crate::sanitize_id;
 use crate::utils::{
@@ -78,6 +80,94 @@ where
             .min(UPLOAD_RETRY_MAX_DELAY_MS);
         sleep_ms(delay_ms).await;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_ciphertext_chunk(
+    paste_id: &str,
+    upload_token: &str,
+    batch: Vec<u8>,
+    uploaded_chunks: u32,
+    uploaded_ciphertext: u64,
+    ciphertext_size: u64,
+    expected_upload_chunks: u64,
+    encrypted_fraction: f32,
+    cancel_flag: Arc<AtomicBool>,
+    mut progress: Signal<Option<ProgressState>>,
+) -> Result<(), String> {
+    let batch_len = batch.len() as u64;
+    let chunk_number = uploaded_chunks.saturating_add(1);
+    let total_chunks = expected_upload_chunks.max(1);
+    let encrypted_fraction = encrypted_fraction.clamp(0.0, 1.0);
+    let base = uploaded_ciphertext;
+    let overall = |completed: u64| -> f32 {
+        (20.0
+            + 35.0 * encrypted_fraction
+            + 40.0 * (completed as f32 / ciphertext_size.max(1) as f32))
+            .clamp(0.0, 95.0)
+    };
+    progress.set(Some(ProgressState {
+        status: format!(
+            "Uploading chunk {}/{} · 0 B / {} · total {} / {}",
+            chunk_number,
+            total_chunks,
+            format_size(batch_len),
+            format_size(base),
+            format_size(ciphertext_size)
+        ),
+        progress: overall(base),
+    }));
+    sleep_ms(0).await;
+    let url = format!(
+        "{}/api/paste/{}/chunk/{}",
+        BASE_URL, paste_id, uploaded_chunks
+    );
+    let mut upload_progress = progress;
+    upload_chunk_with_retry(
+        &url,
+        batch,
+        upload_token,
+        cancel_flag,
+        move |loaded, total| {
+            let fraction = if total > 0 {
+                (loaded as f64 / total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let chunk_loaded = ((batch_len as f64) * fraction) as u64;
+            let completed = base.saturating_add(chunk_loaded);
+            let percent = (20.0
+                + 35.0 * encrypted_fraction
+                + 40.0 * (completed as f32 / ciphertext_size.max(1) as f32))
+                .clamp(0.0, 95.0);
+            upload_progress.set(Some(ProgressState {
+                status: format!(
+                    "Uploading chunk {}/{} · {} / {} · total {} / {}",
+                    chunk_number,
+                    total_chunks,
+                    format_size(chunk_loaded.min(batch_len)),
+                    format_size(batch_len),
+                    format_size(completed.min(ciphertext_size)),
+                    format_size(ciphertext_size)
+                ),
+                progress: percent,
+            }));
+        },
+    )
+    .await?;
+    let completed = base.saturating_add(batch_len);
+    progress.set(Some(ProgressState {
+        status: format!(
+            "Uploaded chunk {}/{} · {} / {}",
+            chunk_number,
+            total_chunks,
+            format_size(completed),
+            format_size(ciphertext_size)
+        ),
+        progress: overall(completed),
+    }));
+    sleep_ms(0).await;
+    Ok(())
 }
 
 /// Sender-held recipient key material kept for the session so the creator can
@@ -475,9 +565,18 @@ pub fn home_view() -> Element {
                     } else {
                         t!("progress-processing-file")
                     },
-                    progress: 0.0,
+                    progress: 2.0,
                 }));
-                let prepared = match prepare_bundle(&plan, &inputs).await {
+                let prepared = match prepare_bundle_with_progress(&plan, &inputs, |done, total| {
+                    let total = total.max(1);
+                    let percent = 2.0 + 18.0 * done as f32 / total as f32;
+                    progress.set(Some(ProgressState {
+                        status: format!("Processing and compressing · {done}/{total} blocks"),
+                        progress: percent,
+                    }));
+                })
+                .await
+                {
                     Ok(value) => value,
                     Err(error) => {
                         popup_ctx
@@ -680,7 +779,7 @@ pub fn home_view() -> Element {
                 let header_bytes = encode_v2_create(&request);
                 progress.set(Some(ProgressState {
                     status: t!("progress-initiating-upload"),
-                    progress: 0.0,
+                    progress: 20.0,
                 }));
                 let init_result =
                     do_xhr_post(&format!("{}/api/paste", BASE_URL), header_bytes, |_, _| {}).await;
@@ -738,9 +837,12 @@ pub fn home_view() -> Element {
                 let mut uploaded_chunks = 0u32;
                 let mut uploaded_ciphertext = 0u64;
                 let expected_upload_chunks = ciphertext_size.div_ceil(UPLOAD_CHUNK_SIZE as u64);
+                let total_blocks = plan.blocks.len().max(1);
+                let total_archive_bytes = prepared.manifest.archive_size;
+                let mut encrypted_input_bytes = 0u64;
                 progress.set(Some(ProgressState {
                     status: t!("progress-encrypting"),
-                    progress: 0.0,
+                    progress: 20.0,
                 }));
                 for (block_index, block) in plan.blocks.iter().enumerate() {
                     if cancel_flag.load(Ordering::Relaxed) {
@@ -749,6 +851,25 @@ pub fn home_view() -> Element {
                         progress.set(None);
                         return;
                     }
+                    let encrypted_fraction = if total_archive_bytes == 0 {
+                        0.0
+                    } else {
+                        (encrypted_input_bytes as f32 / total_archive_bytes as f32).clamp(0.0, 1.0)
+                    };
+                    let uploaded_fraction = (uploaded_ciphertext as f32
+                        / ciphertext_size.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    progress.set(Some(ProgressState {
+                        status: format!(
+                            "Compressing block {}/{} · {} / {} encrypted",
+                            block_index + 1,
+                            total_blocks,
+                            format_size(encrypted_input_bytes.min(total_archive_bytes)),
+                            format_size(total_archive_bytes)
+                        ),
+                        progress: 20.0 + 35.0 * encrypted_fraction + 40.0 * uploaded_fraction,
+                    }));
+                    sleep_ms(0).await;
                     let compressed = match build_compressed_block(block, &inputs).await {
                         Ok(value) => value,
                         Err(e) => {
@@ -771,53 +892,82 @@ pub fn home_view() -> Element {
                         progress.set(None);
                         return;
                     }
-                    if let Err(e) = encoder.push(&compressed, &mut pending) {
-                        cancel_remote_paste(&paste_id, &upload_token).await;
-                        popup_ctx
-                            .write()
-                            .show_error(t!("error-encryption-failed", error: e));
-                        create_cancel.set(None);
-                        progress.set(None);
-                        return;
-                    }
-                    while pending.len() >= UPLOAD_CHUNK_SIZE {
-                        let rest = pending.split_off(UPLOAD_CHUNK_SIZE);
-                        let batch = std::mem::replace(&mut pending, rest);
-                        let batch_len = batch.len();
-                        let sent = upload_chunk_with_retry(
-                            &format!(
-                                "{}/api/paste/{}/chunk/{}",
-                                BASE_URL, paste_id, uploaded_chunks
-                            ),
-                            batch,
-                            &upload_token,
-                            cancel_flag.clone(),
-                            |_, _| {},
-                        )
-                        .await;
-                        if let Err(e) = sent {
+                    let mut offset = 0usize;
+                    while offset < compressed.len() {
+                        if cancel_flag.load(Ordering::Relaxed) {
                             cancel_remote_paste(&paste_id, &upload_token).await;
-                            popup_ctx.write().show_error(t!(
-                                "error-create-paste-failed",
-                                status: e
-                            ));
                             create_cancel.set(None);
                             progress.set(None);
                             return;
                         }
-                        uploaded_ciphertext += batch_len as u64;
-                        uploaded_chunks += 1;
-                        let pct =
-                            uploaded_ciphertext as f32 / ciphertext_size.max(1) as f32 * 100.0;
+                        let end = (offset + CHUNK_SIZE).min(compressed.len());
+                        let slice = &compressed[offset..end];
+                        if let Err(e) = encoder.push(slice, &mut pending) {
+                            cancel_remote_paste(&paste_id, &upload_token).await;
+                            popup_ctx
+                                .write()
+                                .show_error(t!("error-encryption-failed", error: e));
+                            create_cancel.set(None);
+                            progress.set(None);
+                            return;
+                        }
+                        encrypted_input_bytes = encrypted_input_bytes
+                            .saturating_add((end - offset) as u64)
+                            .min(total_archive_bytes);
+                        offset = end;
+                        let encrypted_fraction = if total_archive_bytes == 0 {
+                            0.0
+                        } else {
+                            (encrypted_input_bytes as f32 / total_archive_bytes as f32)
+                                .clamp(0.0, 1.0)
+                        };
+                        let uploaded_fraction = (uploaded_ciphertext as f32
+                            / ciphertext_size.max(1) as f32)
+                            .clamp(0.0, 1.0);
+                        let encrypted_chunks = encoder.chunks_written();
                         progress.set(Some(ProgressState {
                             status: format!(
-                                "Uploading · {} / {}",
-                                format_size(uploaded_ciphertext),
-                                format_size(ciphertext_size)
+                                "Encrypting chunk {}/{} · {} / {}",
+                                encrypted_chunks.min(total_chunks),
+                                total_chunks,
+                                format_size(encrypted_input_bytes.min(total_archive_bytes)),
+                                format_size(total_archive_bytes)
                             ),
-                            progress: pct,
+                            progress: 20.0 + 35.0 * encrypted_fraction + 40.0 * uploaded_fraction,
                         }));
-                        sleep_ms(0).await;
+                        if encrypted_chunks.is_multiple_of(4) || end >= compressed.len() {
+                            sleep_ms(0).await;
+                        }
+                        while pending.len() >= UPLOAD_CHUNK_SIZE {
+                            let rest = pending.split_off(UPLOAD_CHUNK_SIZE);
+                            let batch = std::mem::replace(&mut pending, rest);
+                            let batch_len = batch.len() as u64;
+                            if let Err(e) = upload_ciphertext_chunk(
+                                &paste_id,
+                                &upload_token,
+                                batch,
+                                uploaded_chunks,
+                                uploaded_ciphertext,
+                                ciphertext_size,
+                                expected_upload_chunks,
+                                encrypted_fraction,
+                                cancel_flag.clone(),
+                                progress,
+                            )
+                            .await
+                            {
+                                cancel_remote_paste(&paste_id, &upload_token).await;
+                                popup_ctx.write().show_error(t!(
+                                    "error-create-paste-failed",
+                                    status: e
+                                ));
+                                create_cancel.set(None);
+                                progress.set(None);
+                                return;
+                            }
+                            uploaded_ciphertext += batch_len;
+                            uploaded_chunks += 1;
+                        }
                     }
                 }
                 let data_chunks = match encoder.finish(&mut pending) {
@@ -842,6 +992,16 @@ pub fn home_view() -> Element {
                     progress.set(None);
                     return;
                 }
+                let uploaded_fraction =
+                    (uploaded_ciphertext as f32 / ciphertext_size.max(1) as f32).clamp(0.0, 1.0);
+                progress.set(Some(ProgressState {
+                    status: format!(
+                        "Encrypted {}/{} chunks · sealing final commitment",
+                        data_chunks, total_chunks
+                    ),
+                    progress: 20.0 + 35.0 + 40.0 * uploaded_fraction,
+                }));
+                sleep_ms(0).await;
                 let manifest_hash = match blake3_digest(&prepared.encoded_manifest) {
                     Ok(hash) => hash,
                     Err(e) => {
@@ -876,19 +1036,21 @@ pub fn home_view() -> Element {
                     return;
                 }
                 if !pending.is_empty() {
-                    let batch_len = pending.len();
-                    let sent = upload_chunk_with_retry(
-                        &format!(
-                            "{}/api/paste/{}/chunk/{}",
-                            BASE_URL, paste_id, uploaded_chunks
-                        ),
-                        std::mem::take(&mut pending),
+                    let batch_len = pending.len() as u64;
+                    if let Err(e) = upload_ciphertext_chunk(
+                        &paste_id,
                         &upload_token,
+                        std::mem::take(&mut pending),
+                        uploaded_chunks,
+                        uploaded_ciphertext,
+                        ciphertext_size,
+                        expected_upload_chunks,
+                        1.0,
                         cancel_flag.clone(),
-                        |_, _| {},
+                        progress,
                     )
-                    .await;
-                    if let Err(e) = sent {
+                    .await
+                    {
                         cancel_remote_paste(&paste_id, &upload_token).await;
                         popup_ctx.write().show_error(t!(
                             "error-create-paste-failed",
@@ -898,7 +1060,7 @@ pub fn home_view() -> Element {
                         progress.set(None);
                         return;
                     }
-                    uploaded_ciphertext += batch_len as u64;
+                    uploaded_ciphertext += batch_len;
                     uploaded_chunks += 1;
                 }
                 if uploaded_ciphertext != ciphertext_size
@@ -916,7 +1078,7 @@ pub fn home_view() -> Element {
                 }
                 progress.set(Some(ProgressState {
                     status: t!("progress-finalizing"),
-                    progress: 0.0,
+                    progress: 97.0,
                 }));
                 let complete_result = do_xhr_post_headers(
                     &format!("{}/api/paste/{}/complete", BASE_URL, paste_id),
@@ -1085,7 +1247,7 @@ pub fn home_view() -> Element {
                     role: "status",
                     aria_live: "polite",
                     div { class: "flex items-start justify-between gap-4",
-                        div { class: "text-sm font-semibold text-text", "{prog.status}" }
+                        div { class: "text-sm font-semibold text-text break-words min-w-0", "{prog.status}" }
                         div { class: "flex shrink-0 items-center gap-3",
                             span { class: "text-sm font-mono text-accent", "{prog.progress:.0}%" }
                             if create_cancel.read().is_some() {
@@ -1102,12 +1264,10 @@ pub fn home_view() -> Element {
                             }
                         }
                     }
-                    if !prog.status.starts_with("Uploading") {
-                        div { class: "mt-3 w-full bg-elevated rounded-full h-2 overflow-hidden", role: "progressbar", aria_label: "Current paste step progress", aria_valuemin: "0", aria_valuemax: "100", aria_valuenow: format!("{:.0}", prog.progress),
-                            div {
-                                class: "bg-accent h-full rounded-full transition-all duration-150",
-                                style: "width: {prog.progress.clamp(0.0, 100.0)}%"
-                            }
+                    div { class: "mt-3 w-full bg-elevated rounded-full h-2 overflow-hidden", role: "progressbar", aria_label: "Current paste step progress", aria_valuemin: "0", aria_valuemax: "100", aria_valuenow: format!("{:.0}", prog.progress),
+                        div {
+                            class: "bg-accent h-full rounded-full transition-all duration-150",
+                            style: "width: {prog.progress.clamp(0.0, 100.0)}%"
                         }
                     }
                 }

@@ -2,7 +2,10 @@
 
 mod account;
 mod bundle_web;
+mod capsule_online_web;
+mod capsule_web;
 mod components;
+mod pwa;
 mod utils;
 mod views;
 use crate::account::{
@@ -13,7 +16,7 @@ use crate::utils::do_xhr_get;
 use crate::views::paste_view as P;
 use crate::views::{
     app_layout, benchmark_view as Benchmark, docs_view as Docs, home_view as Home,
-    paste_view as Paste,
+    local_view as Local, paste_view as Paste,
 };
 use components::PopupContext;
 use dioxus::prelude::*;
@@ -36,6 +39,8 @@ enum Route {
     Docs {},
     #[route("/benchmark")]
     Benchmark {},
+    #[route("/local")]
+    Local {},
     #[route("/paste/:id")]
     Paste { id: String },
    #[route("/p/:id")]
@@ -69,6 +74,7 @@ pub fn sanitize_id(id: &str) -> String {
 
 fn main() {
     wasm_logger::init(wasm_logger::Config::default());
+    pwa::register_service_worker();
 
     if let Some(window) = web_sys::window()
         && let Some(storage) = window.session_storage().ok().flatten()
@@ -182,5 +188,16 @@ fn install_document_head() {
         let _ = link.set_attribute("rel", "stylesheet");
         let _ = link.set_attribute("href", &asset!("assets/tailwind.css").to_string());
         let _ = head.append_child(&link);
+    }
+    if let Ok(manifest) = document.create_element("link") {
+        let _ = manifest.set_attribute("rel", "manifest");
+        let _ = manifest.set_attribute("href", "/manifest.webmanifest");
+        let _ = head.append_child(&manifest);
+    }
+    if let Ok(preload) = document.create_element("link") {
+        let _ = preload.set_attribute("rel", "preload");
+        let _ = preload.set_attribute("as", "image");
+        let _ = preload.set_attribute("href", &asset!("assets/workflow.svg").to_string());
+        let _ = head.append_child(&preload);
     }
 }

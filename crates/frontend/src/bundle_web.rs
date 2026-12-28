@@ -13,7 +13,10 @@ use mitsuzo_core::{
     Blake3Hasher, ContentCipherKind, ContentStreamDecoder, V2CommitmentContext, blake3_digest,
     get_ciphertext_size, verify_v2_commitment,
 };
-use mitsuzo_types::{GetPasteV2Header, v2_commitment_ciphertext_len};
+use mitsuzo_types::{
+    CAPSULE_COMMITMENT_RECORD_LEN, GetPasteV2Header, PROTOCOL_VERSION_CAPSULE,
+    v2_commitment_ciphertext_len,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ReadableStreamDefaultReader, RequestInit, Response};
@@ -105,9 +108,11 @@ fn empty_digest() -> Result<[u8; 32], String> {
 
 /// Prepass: hash every file, compress every solid block to compute exact block
 /// sizes, and compute the archive hash. Only one block is held at a time.
-pub async fn prepare_bundle(
+/// Prepass with progress reporting per solid block (hashing + compression).
+pub async fn prepare_bundle_with_progress(
     plan: &BundlePlan,
     inputs: &[BundleInput],
+    mut on_progress: impl FnMut(usize, usize),
 ) -> Result<PreparedBundle, String> {
     let empty = empty_digest()?;
     let mut hashed = vec![false; plan.files.len()];
@@ -120,6 +125,8 @@ pub async fn prepare_bundle(
     let mut compressed_sizes = vec![0u32; plan.blocks.len()];
     let mut active: Option<(usize, Blake3Hasher)> = None;
     let mut archive_hasher = Blake3Hasher::new();
+    let total_blocks = plan.blocks.len();
+    on_progress(0, total_blocks);
     for block in &plan.blocks {
         let mut raw = vec![0u8; block.uncompressed_size as usize];
         for segment in &block.segments {
@@ -157,6 +164,8 @@ pub async fn prepare_bundle(
         archive_hasher
             .absorb(&compressed)
             .map_err(|error| format!("BLAKE3 failed: {error}"))?;
+        on_progress(block.index as usize + 1, total_blocks);
+        crate::utils::sleep_ms(0).await;
     }
     if let Some((index, mut hasher)) = active.take() {
         let mut digest = [0u8; 32];
@@ -321,7 +330,11 @@ pub async fn extract_v2_stream(
     let archive_size =
         usize::try_from(manifest.archive_size).map_err(|_| "Archive is too large".to_string())?;
     let data_cipher_len = get_ciphertext_size(archive_size) as u64;
-    let commitment_len = v2_commitment_ciphertext_len(header.id.len());
+    let commitment_len = if header.protocol_version == PROTOCOL_VERSION_CAPSULE {
+        CAPSULE_COMMITMENT_RECORD_LEN
+    } else {
+        v2_commitment_ciphertext_len(header.id.len())
+    };
     let expected_total = data_cipher_len
         .checked_add(commitment_len as u64)
         .ok_or_else(|| "Ciphertext size overflow".to_string())?;
@@ -400,19 +413,25 @@ pub async fn extract_v2_stream(
         return Err("Ciphertext was truncated or had the wrong length".to_string());
     }
     decoder.finish()?;
-    let committed = verify_v2_commitment(
-        cipher,
-        cek,
-        &header.nonce,
-        &commitment,
-        V2CommitmentContext {
-            paste_id: &header.id,
-            total_chunks: header.total_chunks,
-            archive_len: manifest.archive_size,
-            manifest_hash,
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let committed = if header.protocol_version == PROTOCOL_VERSION_CAPSULE {
+        mitsuzo_capsule::verify_online_capsule_commitment(header, &commitment, cek)
+            .map_err(|error| error.to_string())?
+            .archive_hash
+    } else {
+        verify_v2_commitment(
+            cipher,
+            cek,
+            &header.nonce,
+            &commitment,
+            V2CommitmentContext {
+                paste_id: &header.id,
+                total_chunks: header.total_chunks,
+                archive_len: manifest.archive_size,
+                manifest_hash,
+            },
+        )
+        .map_err(|error| error.to_string())?
+    };
     let summary = extractor.finish().map_err(|error| error.to_string())?;
     if summary.archive_hash != committed {
         return Err("Archive hash does not match authenticated commitment".to_string());

@@ -14,6 +14,32 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.17.0",
+            date: "2026-12-28",
+            items_en: vec![
+                "Added the independent `mitsuzo-capsule` crate for `.mitsu` capsules (`MITSUCAP` magic, explicit format version, fixed 32-byte little-endian prefix) separating immutable content descriptors, mutable authenticated keyrings, encrypted metadata, encrypted payload, and fixed final commitments",
+                "Implemented algorithm-agile key slots with explicit scheme identifiers for password, X-Wing recipient, and recipient-plus-password protection; multiple recipient slots, public and recipient-private hints, separate keyring authentication, fresh nonces on every authenticated-record update, and rejection of unsupported schemes or extensions",
+                "Capsules use random 128-bit content IDs independent of server paste aliases and can add recipients, rewrap password slots, or remove slots without re-encrypting the payload; keyring updates rewrite only the authenticated prefix",
+                "Added capsule-backed protocol v3 online pastes and no-reencryption import/export: legacy v2 commitments remain verified in their original context, capsule exports reuse the payload and commitment unchanged, and v3 imports reconstruct the canonical descriptor without re-encrypting content",
+                "Added Mitsuzo Local: an installable offline web app with a versioned service-worker precache (WASM, JavaScript, CSS, icons, manifest, static assets), explicit offline-readiness status, local encrypted capsule storage using OPFS with Cache Storage fallback and quota errors, and local capsule creation, opening, tree browsing, extraction, export, and key management",
+                "Added offline recipient public-key import/export and offline recipient selection; local operations do not depend on the server and clearly explain that offline capsules cannot enforce server-side expiration, password attempt limits, or burn-after-read policies",
+                "Capsule storage never caches plaintext, credentials, or API responses; service-worker caching is restricted to static shell assets and local capsule fallback stores only encrypted capsule sections",
+                "Shipped a libmagic definition (`packaging/libmagic/mitsuzo`) with MIME type `application/vnd.mitsuzo.capsule`, `.mitsu` extension, format version, and public header inspection, plus durable capsule/recipient fixtures and tests using the standard `file` command",
+                "Improved paste creation progress reporting with real per-block compression status, per-64 KiB encryption chunk counts, per-16 MiB upload chunk counts and bytes sent, and a progress bar that stays visible during uploads",
+            ],
+            items_fa: vec![
+                "افزودن crate مستقل `mitsuzo-capsule` برای کپسول‌های `.mitsu` (جادوی `MITSUCAP`، نسخهٔ صریح قالب و پیشوند ثابت ۳۲ بایتی little-endian) با تفکیک توصیف‌گر تغییرناپذیر محتوا، دسته‌کلید احرازشدهٔ قابل تغییر، فرادادهٔ رمزنگاری‌شده، محتوای رمزنگاری‌شده و تعهد نهایی ثابت",
+                "پیاده‌سازی جایگاه‌های کلید الگوریتم‌محور با شناسه‌های صریح برای رمز عبور، گیرندهٔ X-Wing و گیرنده به‌همراه رمز؛ پشتیبانی از چندین گیرنده، راهنمای عمومی و خصوصی گیرنده، احراز هویت جداگانهٔ دسته‌کلید، nonce تازه در هر به‌روزرسانی رکورد احرازشده و رد طرح‌ها یا افزونه‌های پشتیبانی‌نشده",
+                "کپسول‌ها از شناسهٔ محتوای تصادفی ۱۲۸ بیتی مستقل از نام مستعار سرور استفاده می‌کنند و می‌توان گیرنده افزود، جایگاه رمز را بازپوشش داد یا جایگاه حذف کرد بدون رمزنگاری مجدد محتوا؛ به‌روزرسانی دسته‌کلید فقط پیشوند احرازشده را بازنویسی می‌کند",
+                "افزودن Pasteهای آنلاین نسخهٔ v3 مبتنی بر کپسول و درون‌ریزی/برون‌ریزی بدون رمزنگاری مجدد: تعهدهای قدیمی v2 در بافت اصلی خود بررسی می‌شوند، برون‌ریزی کپسول محتوا و تعهد را بدون تغییر استفاده می‌کند و درون‌ریزی v3 توصیف‌گر استاندارد را بدون رمزنگاری مجدد بازسازی می‌کند",
+                "افزودن میتسوزو محلی: برنامهٔ وب نصب‌پذیر آفلاین با پیش‌بارگذاری نسخه‌دار service worker (WASM، جاوااسکریپت، CSS، آیکون‌ها، manifest و دارایی‌های ثابت)، وضعیت صریح آمادگی آفلاین، ذخیره‌سازی محلی رمزنگاری‌شده با OPFS و پشتیبان Cache Storage همراه با خطاهای سهمیه، و ساخت، باز کردن، مرور درخت، استخراج، برون‌ریزی و مدیریت کلید کپسول‌ها",
+                "افزودن درون‌ریزی/برون‌ریزی کلید عمومی گیرنده برای انتخاب آفلاین گیرنده؛ عملیات محلی به سرور وابسته نیستند و توضیح می‌دهند کپسول‌های آفلاین نمی‌توانند انقضا، محدودیت تلاش رمز یا حذف پس از خواندن سمت سرور را اعمال کنند",
+                "ذخیره‌سازی کپسول هرگز متن ساده، اعتبارنامه‌ها یا پاسخ‌های API را کش نمی‌کند؛ کش service worker فقط به دارایی‌های ثابت پوسته محدود است و پشتیبان محلی فقط بخش‌های رمزنگاری‌شدهٔ کپسول را نگه می‌دارد",
+                "ارائهٔ تعریف libmagic (`packaging/libmagic/mitsuzo`) با نوع MIME برابر `application/vnd.mitsuzo.capsule`، پسوند `.mitsu`، نسخهٔ قالب و بازرسی سرصفحهٔ عمومی، همراه با فیکسچرهای پایدار کپسول/گیرنده و آزمون‌هایی با فرمان استاندارد `file`",
+                "بهبود نمایش پیشرفت ساخت Paste با وضعیت واقعی فشرده‌سازی برای هر بلوک، شمارش chunkهای ۶۴ KiB رمزنگاری، شمارش chunkهای ۱۶ MiB بارگذاری و بایت‌های ارسال‌شده، و نمایان نگه داشتن نوار پیشرفت هنگام بارگذاری",
+            ],
+        },
+        Change {
             version: "v0.16.2",
             date: "2026-12-28",
             items_en: vec![

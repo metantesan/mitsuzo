@@ -14,4 +14,6 @@ pub mod changelog;
 pub use changelog::changelog_section;
 
 pub mod layout;
+pub mod local;
 pub use layout::app_layout;
+pub use local::local_view;

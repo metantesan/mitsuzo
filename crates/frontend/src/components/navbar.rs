@@ -35,6 +35,10 @@ pub fn Navbar() -> Element {
         "px-3 py-1.5 text-sm font-medium relative transition-colors after:absolute after:bottom-0 after:left-1/2 after:-translate-x-1/2 after:h-0.5 after:bg-accent after:transition-all duration-200 {}",
         link_classes(current_route == Route::Benchmark {})
     );
+    let local_cls = format!(
+        "px-3 py-1.5 text-sm font-medium relative transition-colors after:absolute after:bottom-0 after:left-1/2 after:-translate-x-1/2 after:h-0.5 after:bg-accent after:transition-all duration-200 {}",
+        link_classes(current_route == Route::Local {})
+    );
     let account_cls = format!(
         "px-3 py-1.5 text-sm font-medium relative transition-colors after:absolute after:bottom-0 after:left-1/2 after:-translate-x-1/2 after:h-0.5 after:bg-accent after:transition-all duration-200 {}",
         link_classes(current_route == Route::AccountPage {})
@@ -84,6 +88,11 @@ pub fn Navbar() -> Element {
                         to: Route::Benchmark {},
                         class: "{benchmark_cls}",
                         {t!("nav-benchmark")}
+                    }
+                    Link {
+                        to: Route::Local {},
+                        class: "{local_cls}",
+                        {t!("nav-local")}
                     }
                     Link {
                         to: Route::AccountPage {},
@@ -175,6 +184,12 @@ pub fn Navbar() -> Element {
                         class: "text-sm font-medium text-text-secondary hover:text-accent transition-colors",
                         onclick: move |_| menu_open.set(false),
                         {t!("nav-benchmark")}
+                    }
+                    Link {
+                        to: Route::Local {},
+                        class: "text-sm font-medium text-text-secondary hover:text-accent transition-colors",
+                        onclick: move |_| menu_open.set(false),
+                        {t!("nav-local")}
                     }
                     Link {
                         to: Route::AccountPage {},

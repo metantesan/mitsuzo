@@ -492,7 +492,8 @@ async fn download_bundle_payload(
         let frame_bytes = read_frame_from_stream(&fetch.reader, &mut pending).await?;
         let header =
             match split_versioned_paste_frame(&frame_bytes).map_err(|error| error.to_string())? {
-                VersionedPasteFrame::V2 { header, .. } => header,
+                VersionedPasteFrame::V2 { header, .. }
+                | VersionedPasteFrame::Capsule { header, .. } => header,
                 VersionedPasteFrame::Legacy { .. } => {
                     return Err("Paste format changed".to_string());
                 }
@@ -1596,8 +1597,10 @@ async fn do_decrypt(
         if (200..300).contains(&probe.status) {
             let mut pending = Vec::new();
             if let Ok(frame_bytes) = read_frame_from_stream(&probe.reader, &mut pending).await
-                && let Ok(VersionedPasteFrame::V2 { header, .. }) =
-                    split_versioned_paste_frame(&frame_bytes)
+                && let Ok(
+                    VersionedPasteFrame::V2 { header, .. }
+                    | VersionedPasteFrame::Capsule { header, .. },
+                ) = split_versioned_paste_frame(&frame_bytes)
             {
                 let auth = BundleAuthState::Password { password_hash };
                 let opened = match open_v2_bundle(&header, Some(&kek), None) {
@@ -1644,7 +1647,8 @@ async fn do_decrypt(
                             }
                         };
                     let full_header = match split_versioned_paste_frame(&frame_bytes) {
-                        Ok(VersionedPasteFrame::V2 { header, .. }) => header,
+                        Ok(VersionedPasteFrame::V2 { header, .. })
+                        | Ok(VersionedPasteFrame::Capsule { header, .. }) => header,
                         _ => {
                             popup_ctx.write().show_error(t!(
                                 "error-decryption-failed",
@@ -2036,8 +2040,10 @@ async fn do_recipient_decrypt(
                 let mut pending = Vec::new();
                 match read_frame_from_stream(&fetch.reader, &mut pending).await {
                     Ok(frame_bytes) => {
-                        if let Ok(VersionedPasteFrame::V2 { header, .. }) =
-                            split_versioned_paste_frame(&frame_bytes)
+                        if let Ok(
+                            VersionedPasteFrame::V2 { header, .. }
+                            | VersionedPasteFrame::Capsule { header, .. },
+                        ) = split_versioned_paste_frame(&frame_bytes)
                         {
                             match open_v2_bundle(&header, None, Some(&key)) {
                                 Ok((cek, manifest, manifest_hash)) => {
