@@ -7,7 +7,7 @@ FROM rust:1.97-trixie AS builder
 WORKDIR /app
 
 # curl for the cargo-binstall installer.
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang \
     && rm -rf /var/lib/apt/lists/*
 
 # Install cargo-binstall

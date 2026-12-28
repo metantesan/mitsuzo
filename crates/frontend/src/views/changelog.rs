@@ -14,6 +14,16 @@ struct Change {
 fn get_changelog() -> Vec<Change> {
     vec![
         Change {
+            version: "v0.16.2",
+            date: "2026-12-28",
+            items_en: vec![
+                "Fixed Docker image builds by installing clang for the zstd WebAssembly build toolchain",
+            ],
+            items_fa: vec![
+                "رفع خطای ساخت ایمیج Docker با نصب clang برای زنجیره‌ابزار ساخت WebAssembly کتابخانهٔ zstd",
+            ],
+        },
+        Change {
             version: "v0.16.1",
             date: "2026-12-28",
             items_en: vec![
