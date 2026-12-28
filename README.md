@@ -2,12 +2,14 @@
 
 **Send it once. Keep the plaintext yours.**
 
-> **Encrypted bundles and metadata (v0.16):** New pastes encrypt file names,
-> MIME types, directory paths, and manifests client-side. Multi-file bundles
-> use independent 8 MiB solid blocks with optional Zstd compression and remain
-> readable alongside legacy pastes. Hybrid post-quantum recipient encryption
-> uses X-Wing (ML-KEM-768 + X25519); password pastes use Argon2id envelopes,
-> and account sign-in still uses X25519.
+> **Capsules and local mode (v0.17):** Portable `.mitsu` capsules use the
+> `mitsuzo-capsule` crate with authenticated keyrings, multiple password or
+> X-Wing recipient slots, recipient-plus-password protection, encrypted
+> metadata and payloads, and final commitments. The web app's `/local` mode can
+> create, open, browse, extract, and manage capsules entirely offline with a
+> versioned service-worker cache and local encrypted OPFS storage. Online v3
+> pasta interop preserves legacy v2 commitments and never re-encrypts capsule
+> payloads. Encrypted bundles and metadata from v0.16 remain readable.
 
 Mitsuzo is an open-source, self-hostable handoff for secrets and short-lived
 files. It encrypts in the browser or CLI before anything is uploaded, so the
@@ -83,6 +85,12 @@ protection for every feature or every key exchange in the application.
 - Directory tree browsing, individual file downloads, and whole-bundle export in the web app and CLI
 - TTL expiry, try-count limits, and authenticated deletion receipts. Once a receipt is accepted, new downloads are blocked. Downloads already open may finish.
 - Zero-knowledge accounts derived from a BIP39 seed phrase, with X-Wing public keys defining new account IDs
+- Portable `.mitsu` capsules with independent content IDs, authenticated keyrings, and final commitments
+- Password, X-Wing recipient, and recipient-plus-password key slots; add recipients or rotate key protection without re-encrypting content
+- Mitsuzo Local PWA: offline capsule creation, opening, tree browsing, extraction, key management, and recipient public-key import/export
+- Versioned service-worker precaching, OPFS local encrypted storage with Cache Storage fallback, quota handling, and explicit offline-readiness status
+- Capsule online import/export over protocol v3 without re-encrypting payloads, preserving legacy v2 commitment contexts
+- libmagic definition (`packaging/libmagic/mitsuzo`) with `application/vnd.mitsuzo.capsule`, `.mitsu` extension, format version, and header inspection
 - Browser UI, Rust CLI, Docker image, browser encryption benchmark, and English/Persian localization
 - ETag revalidation for static assets, plus baseline browser security headers
 - BSD-3-Clause license and a documented self-hosting path
@@ -201,14 +209,48 @@ not protect against a compromised client, a compromised device, or a server
 that serves modified client code. Read the [security policy](SECURITY.md) for
 the scope and limitations of the security model.
 
+## Capsules and Mitsuzo Local
+
+Capsules are standalone encrypted files with the `.mitsu` extension and the
+8-byte `MITSUCAP` magic. Each capsule separates an immutable public content
+descriptor, a mutable authenticated keyring, encrypted bundle metadata, the
+encrypted payload, and a fixed final commitment. Content IDs are random 128-bit
+values independent of any server paste alias.
+
+Open `/local` in the web app to operate entirely offline after the first visit.
+The app precaches versioned static assets through a service worker, stores
+encrypted capsule prefixes and payloads in OPFS (or Cache Storage fallback),
+and never stores plaintext or credentials. Local mode supports capsule
+creation, opening, directory browsing, individual/tar extraction, keyring
+updates (adding recipients, rewrapping password slots, and removing slots),
+capsule import/export, and offline recipient public-key files. Local capsules
+are portable files, so they cannot enforce server-side expiry, password attempt
+limits, or burn-after-read policies.
+
+Capsule-backed online pastes use protocol v3. Importing a legacy v2 paste
+verifies its original v2 commitment context before creating a fresh capsule
+commitment; exporting a capsule uploads its payload and commitment unchanged
+with a separate server delivery policy. The CLI can also download v3 pastes.
+
+To make the standard `file` command recognize capsules, ship or install the
+libmagic definition:
+
+```bash
+file -m packaging/libmagic/mitsuzo capsule.mitsu
+# Mitsuzo encrypted capsule, format version 1, flags 0, envelope ..., metadata ..., payload ...
+file -b --mime-type -m packaging/libmagic/mitsuzo capsule.mitsu
+# application/vnd.mitsuzo.capsule
+```
+
 ## Browser benchmark and transfer progress
 
 The web app includes a `/benchmark` page that compares single-threaded browser
 encryption and decryption throughput for ChaCha20-Poly1305 and
 XChaCha20-Poly1305. It can run up to 1 GiB and reports the measured cipher
 throughput; it does not measure file reading, upload, network, or server time.
-Paste creation shows its current stage, transferred bytes, and throughput, with
-an option to cancel an in-progress upload.
+Paste creation shows its current stage for processing/compression, encryption,
+and uploading, including transferred bytes and a visible progress bar throughout,
+with an option to cancel an in-progress upload.
 
 ## Self-hosting
 
@@ -260,7 +302,9 @@ crates/cli        Rust command-line client
 crates/types      Versioned wire protocol and shared request/response types
 crates/core       Crypto, key management, auth primitives, content framing, integrity, metadata encryption
 crates/bundle     Bundle manifests, file extents, block indexing, streaming compression/decompression
+crates/capsule    Platform-independent `.mitsu` capsule format, keyrings, commitments, recipient keys, and online interop
 crates/migration  Database schema and migrations
+packaging/libmagic  Standard `file` magic definition for Mitsuzo capsules
 ```
 
 ## Contributing and security

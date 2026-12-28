@@ -37,7 +37,11 @@ database backups. The browser or CLI encrypts content and metadata before
 upload, and the server receives ciphertext plus only the minimal delivery,
 auth, expiry, size, and storage state needed to serve, expire, and rate-limit
 a paste. Legacy pastes created before v0.16 may still contain plaintext file
-metadata.
+metadata. Offline capsules stored in Mitsuzo Local are portable files: they
+cannot enforce server-side expiration, password attempt limits, or
+burn-after-read policies, and local storage quotas or device compromise are the
+device owner's responsibility. Service-worker caches contain only static shell
+assets; plaintext, credentials, and sensitive API responses are never cached.
 
 Mitsuzo does not protect against:
 
