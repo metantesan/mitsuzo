@@ -14,6 +14,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227_000006_paste_uid_lifecycle::Migration),
             Box::new(m20261227_000007_storage_and_account_recovery::Migration),
             Box::new(m20261228_000008_encrypted_bundle_metadata::Migration),
+            Box::new(m20261229_000009_multi_recipient::Migration),
         ]
     }
 }
@@ -838,6 +839,83 @@ mod m20261228_000008_encrypted_bundle_metadata {
     }
 }
 
+mod m20261229_000009_multi_recipient {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m20261229_000009_multi_recipient"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        fn use_transaction(&self) -> Option<bool> {
+            Some(true)
+        }
+
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .create_table(
+                    Table::create()
+                        .table(PasteMultiRecipients::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::PasteUid)
+                                .string()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::RecipientKid)
+                                .binary()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::RecipientPub)
+                                .binary()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::EphemeralPub)
+                                .binary()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::Nonce)
+                                .binary()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::SealedCek)
+                                .binary()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(PasteMultiRecipients::XwingCiphertext)
+                                .binary()
+                                .not_null(),
+                        )
+                        .primary_key(
+                            Index::create()
+                                .col(PasteMultiRecipients::PasteUid)
+                                .col(PasteMultiRecipients::RecipientKid),
+                        )
+                        .to_owned(),
+                )
+                .await
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            require_empty_storage(manager).await?;
+            manager
+                .drop_table(Table::drop().table(PasteMultiRecipients::Table).to_owned())
+                .await
+        }
+    }
+}
+
 #[derive(Iden)]
 enum Pastes {
     Table,
@@ -923,4 +1001,16 @@ enum AppState {
     Table,
     Key,
     Value,
+}
+
+#[derive(Iden)]
+enum PasteMultiRecipients {
+    Table,
+    PasteUid,
+    RecipientKid,
+    RecipientPub,
+    EphemeralPub,
+    Nonce,
+    SealedCek,
+    XwingCiphertext,
 }

@@ -1,6 +1,7 @@
 pub mod account;
 pub mod chunk;
 pub mod credential;
+pub mod multi_recipient;
 pub mod paste;
 pub mod recipient;
 pub mod recipient_inbox;

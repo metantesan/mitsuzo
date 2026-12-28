@@ -18,14 +18,14 @@ use mitsuzo_types::{
     AccountProfileResponse, AccountRecord, AccountRegistrationChallenge, AccountRegistrationProof,
     AccountXWingKeyRequest, AccountXWingKeyResponse, CAPSULE_COMMITMENT_RECORD_LEN,
     CAPSULE_CREATE_FORMAT_MARKER, CHUNK_SIZE, ChallengeResponse, ChangeNameRequest,
-    ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, CreatePasteV2Request,
-    ENCRYPTED_CREATE_FORMAT_MARKER, ENCRYPTED_METADATA_MAGIC, FailedAttempt, GetPasteHeader,
-    GetPasteV2Header, GetSaltResponse, GetStatsResponse, InboxResponse, InitPasteResponse,
-    PROTOCOL_VERSION_CAPSULE, PROTOCOL_VERSION_ENCRYPTED_BUNDLE, PasteAuthMode, PasteRecipientInfo,
-    RecipientAuthChallenge, RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE,
-    v2_commitment_ciphertext_len,
+    ChangePasswordRequest, ChunkInfoResponse, CreatePasteHeader, CreatePasteMultiRequest,
+    CreatePasteV2Request, ENCRYPTED_CREATE_FORMAT_MARKER, ENCRYPTED_METADATA_MAGIC, FailedAttempt,
+    GetPasteHeader, GetPasteV2Header, GetSaltResponse, GetStatsResponse, InboxResponse,
+    InitPasteResponse, MULTI_RECIPIENT_CREATE_FORMAT_MARKER, PROTOCOL_VERSION_CAPSULE,
+    PROTOCOL_VERSION_ENCRYPTED_BUNDLE, PasteAuthMode, PasteRecipientInfo, RecipientAuthChallenge,
+    RecipientEnvelope, RegisterAccountRequest, UPLOAD_CHUNK_SIZE, v2_commitment_ciphertext_len,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path as FsPath};
 use std::sync::{Mutex, OnceLock};
@@ -413,6 +413,9 @@ pub async fn init_paste(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
+    if body.starts_with(MULTI_RECIPIENT_CREATE_FORMAT_MARKER) {
+        return init_paste_multi(&state, &body).await;
+    }
     if body.starts_with(CAPSULE_CREATE_FORMAT_MARKER) {
         return init_encrypted_paste(&state, &body, true).await;
     }
@@ -543,6 +546,118 @@ pub async fn init_paste(
 
     info!(id = %id_str, "paste initialized");
 
+    Ok(encode(&InitPasteResponse {
+        id: id_str,
+        upload_token,
+    }))
+}
+
+const MAX_MULTI_RECIPIENTS: usize = 64;
+
+async fn init_paste_multi(state: &AppState, body: &[u8]) -> Result<Vec<u8>, StatusCode> {
+    if body.len() < 8 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let request: CreatePasteMultiRequest =
+        decode(&body[8..]).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if request.protocol_version != PROTOCOL_VERSION_ENCRYPTED_BUNDLE
+        || request.cipher.nonce_len() != request.nonce.len()
+        || (request.nonce.len() != 12 && request.nonce.len() != 24)
+        || request.total_chunks == 0
+        || request.recipients.is_empty()
+        || request.recipients.len() > MAX_MULTI_RECIPIENTS
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let commitment_len = v2_commitment_ciphertext_len(6) as u64;
+    let overhead = u64::from(request.total_chunks)
+        .checked_mul(16)
+        .and_then(|value| value.checked_add(commitment_len))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if request.ciphertext_size < overhead {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let archive_len = request.ciphertext_size - overhead;
+    let max_archive = u64::from(request.total_chunks)
+        .checked_mul(CHUNK_SIZE as u64)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let min_archive = if request.total_chunks == 1 {
+        0
+    } else {
+        (u64::from(request.total_chunks) - 1)
+            .checked_mul(CHUNK_SIZE as u64)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(StatusCode::BAD_REQUEST)?
+    };
+    if archive_len < min_archive || archive_len > max_archive {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let max_ciphertext = state
+        .config
+        .max_file_size
+        .saturating_add(
+            (state.config.max_file_size / CHUNK_SIZE as u64)
+                .saturating_add(2)
+                .saturating_mul(16),
+        )
+        .saturating_add(4096);
+    if request.ciphertext_size > max_ciphertext {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if request.encrypted_metadata.is_empty()
+        || request.encrypted_metadata.len() > MAX_ENCRYPTED_METADATA_LEN + 50
+        || !request
+            .encrypted_metadata
+            .starts_with(ENCRYPTED_METADATA_MAGIC)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut seen = HashSet::new();
+    for recipient in &request.recipients {
+        if !seen.insert(recipient.recipient.recipient_kid) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if recipient.xwing_ciphertext.len() != mitsuzo_core::XWING_CIPHERTEXT_SIZE
+            || recipient.recipient.ephemeral_pub != [0u8; 32]
+            || recipient.recipient.recipient_kid == [0u8; 32]
+            || recipient.recipient.nonce == [0u8; 12]
+            || recipient.recipient.sealed_cek == [0u8; 48]
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let account = state
+            .db
+            .get_account_by_kid(&recipient.recipient.recipient_kid)
+            .await
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if account.pubkey != recipient.recipient_pub
+            || account
+                .xwing_pubkey
+                .as_deref()
+                .is_none_or(|key| kid_from_xwing_pubkey(key) != account.kid)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let mut request = request;
+    request.ttl_seconds = match request.ttl_seconds {
+        Some(ttl) if ttl > 0 => Some(ttl.min(state.config.max_ttl_seconds.max(1))),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let mut upload_token = [0u8; 32];
+    getrandom::fill(&mut upload_token).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let upload_token_hash = sha256(&upload_token);
+    let id_str = state
+        .db
+        .create_paste_multi(&request, &upload_token_hash)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    info!(
+        id = %id_str,
+        protocol = 2,
+        recipients = request.recipients.len(),
+        "multi-recipient encrypted bundle paste initialized"
+    );
     Ok(encode(&InitPasteResponse {
         id: id_str,
         upload_token,
@@ -849,6 +964,13 @@ pub async fn get_salt(
         .filter(crate::db::is_downloadable)
         .ok_or(StatusCode::NOT_FOUND)?;
     if paste.recipient_pub.is_some() {
+        if state.db.has_multi_recipients(&paste.uid).await {
+            return Ok(encode(&GetSaltResponse {
+                mode: PasteAuthMode::Recipient,
+                salt: None,
+                recipient: None,
+            }));
+        }
         let kid: [u8; 32] = paste
             .recipient_kid
             .as_deref()
@@ -995,6 +1117,10 @@ fn to_hex(bytes: &[u8]) -> String {
 
 /// Decode a hex account id, accepting an optional `0x` prefix and either the
 /// full 32-byte hash or the 20-byte display prefix.
+fn kid_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn parse_kid_hex(s: &str) -> Result<Vec<u8>, ()> {
     let s = s.strip_prefix("0x").unwrap_or(s);
     if s.is_empty() || !s.len().is_multiple_of(2) || (s.len() != 40 && s.len() != 64) {
@@ -1106,6 +1232,7 @@ pub async fn get_paste_challenge(
     State(state): State<AppState>,
     client_ip: ClientIp,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Vec<u8>, StatusCode> {
     if !state
         .limiter
@@ -1125,6 +1252,24 @@ pub async fn get_paste_challenge(
     let Some(recipient_pub) = meta.recipient_pub else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if state.db.has_multi_recipients(&paste.uid).await {
+        let kid_raw = headers
+            .get("x-account-kid")
+            .and_then(|value| value.to_str().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let kid_bytes = parse_kid_hex(kid_raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let record = state
+            .db
+            .get_multi_recipient(&paste.uid, &kid_bytes)
+            .await
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let key = format!(
+            "paste:{}:{}",
+            paste.uid,
+            kid_hex(&record.envelope.recipient_kid)
+        );
+        return make_recipient_challenge(&state, key, &record.recipient_pub).await;
+    }
     make_recipient_challenge(&state, format!("paste:{}", paste.uid), &recipient_pub).await
 }
 
@@ -1156,27 +1301,24 @@ fn kid_matches(expected: &[u8], provided: &[u8]) -> bool {
 
 /// Verify the `X-Account-Proof: <kid>:<b64-response>` header against the
 /// paste's stored recipient. Single-use challenge is consumed on success.
-async fn verify_recipient_proof(
-    state: &AppState,
-    paste: &crate::entities::paste::Model,
+/// Returns the matched recipient envelope and X-Wing ciphertext for
+/// multi-recipient pastes.
+fn proof_query_kid(
     headers: &HeaderMap,
-    meta: &mitsuzo_types::PasteMeta,
-) -> Result<bool, ApiError> {
-    let Some(recipient_kid) = meta.recipient_kid else {
-        return Ok(false);
-    };
-    let (kid_bytes, response) = match parse_account_proof(headers) {
-        Ok(parsed) => parsed,
-        Err(StatusCode::UNAUTHORIZED) => return Ok(false),
-        Err(status) => return Err(ApiError::Status(status)),
-    };
-    if !kid_matches(&recipient_kid, &kid_bytes) {
-        return Ok(false);
+    proof: Option<&(Vec<u8>, Vec<u8>)>,
+) -> Result<Option<Vec<u8>>, StatusCode> {
+    if let Some((kid, _)) = proof {
+        return Ok(Some(kid.clone()));
     }
-    Ok(state
-        .challenges
-        .verify_and_consume(&format!("paste:{}", paste.uid), &response)
-        .await)
+    match headers
+        .get("x-account-kid")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(value) => parse_kid_hex(value)
+            .map(Some)
+            .map_err(|_| StatusCode::BAD_REQUEST),
+        None => Ok(None),
+    }
 }
 
 pub(crate) async fn get_paste_data(
@@ -1201,21 +1343,74 @@ pub(crate) async fn get_paste_data(
         .and_then(parse_range);
     let mut issue_grant = false;
     let mut recipient_envelope: Option<RecipientEnvelope> = None;
+    let mut recipient_xwing_ciphertext: Option<Vec<u8>> = None;
     let password_binding = if meta.recipient_pub.is_some() {
-        let challenge_key = format!("paste:{}", paste.uid);
-        if !verify_recipient_proof(&state, &paste, &headers, &meta).await? {
-            let recipient_pub = meta
-                .recipient_pub
-                .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
-            return issue_recipient_challenge(&state, challenge_key, &recipient_pub).await;
-        }
-        recipient_envelope = Some(
-            state
+        let mut authenticated = false;
+        if state.db.has_multi_recipients(&paste.uid).await {
+            let proof = match parse_account_proof(&headers) {
+                Ok(parsed) => Some(parsed),
+                Err(StatusCode::UNAUTHORIZED) => None,
+                Err(status) => return Err(ApiError::Status(status)),
+            };
+            let query_kid = proof_query_kid(&headers, proof.as_ref())?
+                .ok_or(ApiError::Status(StatusCode::UNAUTHORIZED))?;
+            let record = state
                 .db
-                .get_recipient_envelope(&paste.uid)
+                .get_multi_recipient(&paste.uid, &query_kid)
                 .await
-                .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
-        );
+                .ok_or(ApiError::Status(StatusCode::UNAUTHORIZED))?;
+            let key = format!(
+                "paste:{}:{}",
+                paste.uid,
+                kid_hex(&record.envelope.recipient_kid)
+            );
+            if let Some((proof_kid, response)) = proof.as_ref() {
+                authenticated = kid_matches(&record.envelope.recipient_kid, proof_kid)
+                    && state.challenges.verify_and_consume(&key, response).await;
+            }
+            if !authenticated {
+                return issue_recipient_challenge(&state, key, &record.recipient_pub).await;
+            }
+            recipient_envelope = Some(record.envelope);
+            recipient_xwing_ciphertext = Some(record.xwing_ciphertext);
+        } else {
+            let recipient_kid = meta
+                .recipient_kid
+                .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+            let proof = match parse_account_proof(&headers) {
+                Ok(parsed) => Some(parsed),
+                Err(StatusCode::UNAUTHORIZED) => None,
+                Err(status) => return Err(ApiError::Status(status)),
+            };
+            if let Some((kid_bytes, response)) = proof
+                && kid_matches(&recipient_kid, &kid_bytes)
+                && state
+                    .challenges
+                    .verify_and_consume(&format!("paste:{}", paste.uid), &response)
+                    .await
+            {
+                authenticated = true;
+            }
+            if !authenticated {
+                let recipient_pub = meta
+                    .recipient_pub
+                    .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?;
+                return issue_recipient_challenge(
+                    &state,
+                    format!("paste:{}", paste.uid),
+                    &recipient_pub,
+                )
+                .await;
+            }
+            recipient_envelope = Some(
+                state
+                    .db
+                    .get_recipient_envelope(&paste.uid)
+                    .await
+                    .ok_or(ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR))?,
+            );
+            recipient_xwing_ciphertext = state.db.get_xwing_ciphertext(&paste.uid).await;
+        }
         None
     } else if let Some(token) = headers.get(mitsuzo_types::DOWNLOAD_TOKEN_HEADER) {
         if range.is_none() {
@@ -1249,7 +1444,7 @@ pub(crate) async fn get_paste_data(
     let file = content.file;
     state.db.increment_success().await;
     let (try_count, ttl) = remaining_from_model(&paste);
-    let xwing_ciphertext = state.db.get_xwing_ciphertext(&paste.uid).await;
+    let xwing_ciphertext = recipient_xwing_ciphertext;
 
     let frame = if paste.version.is_encrypted_bundle() {
         let cipher = paste

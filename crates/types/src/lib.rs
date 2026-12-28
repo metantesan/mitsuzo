@@ -598,6 +598,45 @@ impl CipherSuite {
     }
 }
 
+/// Prefix for multi-recipient encrypted-bundle create requests.
+pub const MULTI_RECIPIENT_CREATE_FORMAT_MARKER: &[u8; 8] = b"MITSUMR1";
+
+/// One recipient envelope for a multi-recipient paste.
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct MultiRecipientEnvelope {
+    pub recipient: RecipientEnvelope,
+    /// Recipient X25519 public key used for challenge authentication.
+    pub recipient_pub: [u8; 32],
+    /// X-Wing KEM ciphertext used to recover the recipient's shared secret.
+    pub xwing_ciphertext: Vec<u8>,
+}
+
+/// Protocol v2 create request encrypted to multiple recipient accounts. Each
+/// recipient receives an independent X-Wing encapsulation of the same CEK;
+/// the encrypted payload and metadata are shared.
+#[derive(Serialize, Deserialize, bitcode::Encode, bitcode::Decode, Debug, Clone, PartialEq)]
+pub struct CreatePasteMultiRequest {
+    pub protocol_version: u16,
+    pub cipher: CipherSuite,
+    pub nonce: Vec<u8>,
+    pub ttl_seconds: Option<u32>,
+    pub allow_download: bool,
+    pub burn_after_read: bool,
+    pub burn_receipt_hash: [u8; 32],
+    pub total_chunks: u32,
+    pub ciphertext_size: u64,
+    pub encrypted_metadata: Vec<u8>,
+    pub recipients: Vec<MultiRecipientEnvelope>,
+}
+
+pub fn encode_multi_recipient_create(request: &CreatePasteMultiRequest) -> Vec<u8> {
+    let encoded = bitcode::encode(request);
+    let mut result = Vec::with_capacity(8 + encoded.len());
+    result.extend_from_slice(MULTI_RECIPIENT_CREATE_FORMAT_MARKER);
+    result.extend_from_slice(&encoded);
+    result
+}
+
 /// Version 2 paste creation request. All user-visible file and bundle metadata
 /// travels in `encrypted_metadata`; the server only receives delivery and
 /// authorization state.

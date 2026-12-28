@@ -388,3 +388,221 @@ async fn capsule_v3_paste_round_trips_and_uses_capsule_frame() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn multi_recipient_paste_authorizes_each_recipient_envelope() {
+    use mitsuzo_core::{
+        generate_x25519_keypair, open_challenge, open_content_key_for_xwing_account,
+        seal_content_key_for_xwing,
+    };
+    use mitsuzo_types::{
+        CreatePasteMultiRequest, MultiRecipientEnvelope, RecipientAuthChallenge, RecipientEnvelope,
+        encode_multi_recipient_create,
+    };
+    let (state, db, dir) = test_state().await;
+    let router = api_router(state.clone());
+    let peer = "203.0.113.95";
+    let mut accounts = Vec::new();
+    for (index, name) in ["Alice", "Bob"].iter().enumerate() {
+        let (scalar, pubkey) = generate_x25519_keypair().expect("x25519");
+        let xwing_pubkey = mitsuzo_core::derive_xwing_account_public_key(&scalar).expect("xwing");
+        let kid = mitsuzo_core::kid_from_xwing_pubkey(&xwing_pubkey);
+        db.put_account(&mitsuzo_types::AccountRecord {
+            kid,
+            pubkey,
+            name: (*name).to_string(),
+            created_at: 1 + index as u64,
+            xwing_pubkey: Some(xwing_pubkey.clone()),
+        })
+        .await
+        .expect("account");
+        accounts.push((scalar, pubkey, xwing_pubkey, kid));
+    }
+    let content_key = [0x41u8; 32];
+    let encrypted_metadata =
+        mitsuzo_core::encrypt_metadata(&content_key, b"multi manifest").expect("metadata");
+    let recipients = accounts
+        .iter()
+        .map(|(_, pubkey, xwing_pubkey, kid)| {
+            let (_shared, kem, nonce, sealed_cek) =
+                seal_content_key_for_xwing(xwing_pubkey, &content_key).expect("seal");
+            MultiRecipientEnvelope {
+                recipient: RecipientEnvelope {
+                    recipient_kid: *kid,
+                    ephemeral_pub: [0u8; 32],
+                    nonce,
+                    sealed_cek,
+                },
+                recipient_pub: *pubkey,
+                xwing_ciphertext: kem,
+            }
+        })
+        .collect::<Vec<_>>();
+    let ciphertext_size = valid_ciphertext_size(100, 1);
+    let multi_request = CreatePasteMultiRequest {
+        protocol_version: mitsuzo_types::PROTOCOL_VERSION_ENCRYPTED_BUNDLE,
+        cipher: CipherSuite::XChaCha20Poly1305,
+        nonce: vec![0x33; 24],
+        ttl_seconds: Some(3600),
+        allow_download: true,
+        burn_after_read: false,
+        burn_receipt_hash: [0; 32],
+        total_chunks: 1,
+        ciphertext_size,
+        encrypted_metadata: encrypted_metadata.clone(),
+        recipients,
+    };
+    let init = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/paste",
+            peer,
+            &[],
+            encode_multi_recipient_create(&multi_request),
+        ))
+        .await
+        .expect("init");
+    assert_eq!(init.status(), StatusCode::OK);
+    let init: InitPasteResponse = bitcode::decode(&body_bytes(init).await).expect("init decode");
+    let id = init.id;
+    let token = STANDARD.encode(init.upload_token);
+    let ciphertext: Vec<u8> = (0..ciphertext_size).map(|i| (i % 251) as u8).collect();
+    let upload = router
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            &format!("/paste/{id}/chunk/0"),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            ciphertext.clone(),
+        ))
+        .await
+        .expect("upload");
+    assert_eq!(upload.status(), StatusCode::OK);
+    let complete = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("/paste/{id}/complete"),
+            peer,
+            &[("x-upload-token", token.as_str())],
+            vec![],
+        ))
+        .await
+        .expect("complete");
+    assert_eq!(complete.status(), StatusCode::OK);
+
+    let salt = router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/paste/{id}/salt"),
+            peer,
+            &[],
+            vec![],
+        ))
+        .await
+        .expect("salt");
+    assert_eq!(salt.status(), StatusCode::OK);
+    let salt: GetSaltResponse = bitcode::decode(&body_bytes(salt).await).expect("salt decode");
+    assert_eq!(salt.mode, PasteAuthMode::Recipient);
+    assert!(
+        salt.recipient.is_none(),
+        "multi-recipient salt hides recipient list"
+    );
+
+    for (scalar, _pubkey, _xwing, kid) in &accounts {
+        let kid_hex: String = kid.iter().map(|b| format!("{b:02x}")).collect();
+        let challenge = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/paste/{id}/challenge"),
+                peer,
+                &[("x-account-kid", kid_hex.as_str())],
+                vec![],
+            ))
+            .await
+            .expect("challenge");
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge: RecipientAuthChallenge =
+            bitcode::decode(&body_bytes(challenge).await).expect("challenge decode");
+        let response_nonce = open_challenge(
+            scalar,
+            &challenge.challenge.ephemeral_pub,
+            &challenge.challenge.nonce,
+            &challenge.challenge.sealed,
+        )
+        .expect("solve");
+        let prefix: String = kid[..20].iter().map(|b| format!("{b:02x}")).collect();
+        let proof = format!("{}:{}", prefix, STANDARD.encode(response_nonce));
+        let data = router
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/paste/{id}/data"),
+                peer,
+                &[("x-account-proof", proof.as_str())],
+                vec![],
+            ))
+            .await
+            .expect("data");
+        assert_eq!(data.status(), StatusCode::OK);
+        let body = body_bytes(data).await;
+        match split_versioned_paste_frame(&body).expect("frame") {
+            VersionedPasteFrame::V2 {
+                header,
+                ciphertext: payload,
+            } => {
+                assert_eq!(header.encrypted_metadata, encrypted_metadata);
+                assert_eq!(payload, ciphertext.as_slice());
+                let envelope = header.recipient.expect("recipient envelope");
+                assert_eq!(&envelope.recipient_kid, kid);
+                let kem = header.xwing_ciphertext.expect("xwing ciphertext");
+                let opened = open_content_key_for_xwing_account(
+                    scalar,
+                    &kem,
+                    &envelope.nonce,
+                    &envelope.sealed_cek,
+                )
+                .expect("open content key");
+                assert_eq!(opened, content_key);
+            }
+            _ => panic!("expected v2 frame"),
+        }
+        assert!(
+            db.list_recipient_pastes(kid)
+                .await
+                .iter()
+                .any(|listing| listing.id == id)
+        );
+    }
+    // An unrelated account is not authorized and cannot obtain a challenge.
+    let (stranger_scalar, stranger_pub) = generate_x25519_keypair().expect("x25519");
+    let stranger_xwing =
+        mitsuzo_core::derive_xwing_account_public_key(&stranger_scalar).expect("xwing");
+    let stranger_kid = mitsuzo_core::kid_from_xwing_pubkey(&stranger_xwing);
+    db.put_account(&mitsuzo_types::AccountRecord {
+        kid: stranger_kid,
+        pubkey: stranger_pub,
+        name: "Stranger".to_string(),
+        created_at: 3,
+        xwing_pubkey: Some(stranger_xwing),
+    })
+    .await
+    .expect("stranger");
+    let stranger_hex: String = stranger_kid.iter().map(|b| format!("{b:02x}")).collect();
+    let challenge = router
+        .oneshot(request(
+            Method::GET,
+            &format!("/paste/{id}/challenge"),
+            peer,
+            &[("x-account-kid", stranger_hex.as_str())],
+            vec![],
+        ))
+        .await
+        .expect("stranger challenge");
+    assert_eq!(challenge.status(), StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(dir);
+}

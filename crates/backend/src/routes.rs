@@ -20,6 +20,7 @@ fn allowed_headers() -> Vec<HeaderName> {
         axum::http::header::ACCEPT,
         HeaderName::from_static("x-password-hash"),
         HeaderName::from_static("x-account-proof"),
+        HeaderName::from_static("x-account-kid"),
         HeaderName::from_static("x-upload-token"),
         HeaderName::from_static(mitsuzo_types::DOWNLOAD_TOKEN_HEADER),
     ]

@@ -1,7 +1,8 @@
 use bitcode::{decode, encode};
 use eyre::{Context, eyre};
 use mitsuzo_types::{
-    AccountRecord, DataType, KeyEnvelope, PasteInboxListing, PasteMeta, RecipientEnvelope,
+    AccountRecord, CreatePasteMultiRequest, DataType, KeyEnvelope, PasteInboxListing, PasteMeta,
+    RecipientEnvelope,
 };
 use rand::RngExt;
 use sea_orm::{
@@ -19,8 +20,25 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::entities::{account, chunk, credential, paste, recipient, recipient_inbox, stat};
+use crate::entities::{
+    account, chunk, credential, multi_recipient, paste, recipient, recipient_inbox, stat,
+};
 use crate::rate_limit::RateLimiter;
+
+#[derive(Clone, Debug)]
+pub struct MultiRecipientRecord {
+    pub envelope: RecipientEnvelope,
+    pub recipient_pub: [u8; 32],
+    pub xwing_ciphertext: Vec<u8>,
+}
+
+fn kid_query_matches(expected: &[u8; 32], provided: &[u8]) -> bool {
+    match provided.len() {
+        20 => &expected[..20] == provided,
+        32 => expected.as_slice() == provided,
+        _ => false,
+    }
+}
 
 #[derive(Clone)]
 pub struct DataStore {
@@ -870,6 +888,133 @@ impl DataStore {
             .await
     }
 
+    /// Create a protocol v2 encrypted-bundle paste addressed to multiple
+    /// recipient accounts. Each recipient gets an independent envelope stored
+    /// in `paste_multi_recipients`; the legacy recipient columns hold the
+    /// first recipient so existing active-mode checks stay consistent.
+    pub async fn create_paste_multi(
+        &self,
+        request: &CreatePasteMultiRequest,
+        upload_token_hash: &[u8; 32],
+    ) -> eyre::Result<String> {
+        let expected_size = i64::try_from(request.ciphertext_size)
+            .map_err(|_| eyre!("Ciphertext size does not fit in storage integer"))?;
+        for _ in 0..100 {
+            let candidate = {
+                let mut rng = rand::rng();
+                rng.random_range(100_000u32..1_000_000).to_string()
+            };
+            if self
+                .try_init_paste_multi(&candidate, request, expected_size, upload_token_hash)
+                .await?
+                .is_some()
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(eyre!("unable to claim a paste ID after 100 attempts"))
+    }
+
+    async fn try_init_paste_multi(
+        &self,
+        id: &str,
+        request: &CreatePasteMultiRequest,
+        expected_size: i64,
+        upload_token_hash: &[u8; 32],
+    ) -> eyre::Result<Option<String>> {
+        use mitsuzo_types::CipherSuite;
+        let first = request
+            .recipients
+            .first()
+            .ok_or_else(|| eyre!("multi-recipient paste has no recipients"))?;
+        let expiration_timestamp = match request.ttl_seconds {
+            Some(ttl) if ttl > 0 => (epoch_secs() + u64::from(ttl)) as i64,
+            _ => 0,
+        };
+        let uid = Uuid::now_v7().to_string();
+        let version = match request.cipher {
+            CipherSuite::ChaCha20Poly1305 => {
+                paste::PasteVersion::V2XWingHkdfSha256ChaCha20Poly1305EncryptedBundle
+            }
+            CipherSuite::XChaCha20Poly1305 => {
+                paste::PasteVersion::V2XWingHkdfSha256XChaCha20Poly1305EncryptedBundle
+            }
+        };
+        let txn = self
+            .db
+            .begin()
+            .await
+            .wrap_err("Failed to begin transaction")?;
+        let inserted = paste::Entity::insert(paste::ActiveModel {
+            uid: Set(uid.clone()),
+            version: Set(version),
+            id: Set(id.to_owned()),
+            try_count: Set(0),
+            expiration_timestamp: Set(expiration_timestamp),
+            data_type: Set(encode(&DataType::Bundle)),
+            filename: Set(None),
+            content_type: Set(None),
+            total_chunks: Set(request.total_chunks as i32),
+            received_chunks: Set(0),
+            allow_download: Set(request.allow_download),
+            burn_after_read: Set(request.burn_after_read),
+            recipient_pub: Set(Some(first.recipient_pub.to_vec())),
+            recipient_kid: Set(Some(first.recipient.recipient_kid.to_vec())),
+            burn_receipt_hash: Set(request.burn_receipt_hash.to_vec()),
+            burned: Set(false),
+            upload_token_hash: Set(Some(upload_token_hash.to_vec())),
+            state: Set(paste::PasteState::Uploading),
+            storage_reconciled: Set(true),
+            content_nonce: Set(Some(request.nonce.clone())),
+            encrypted_metadata: Set(Some(request.encrypted_metadata.clone())),
+            expected_size: Set(Some(expected_size)),
+        })
+        .on_conflict(
+            OnConflict::column(paste::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(&txn)
+        .await
+        .wrap_err("Failed to insert paste")?;
+        if inserted == 0 {
+            txn.rollback().await?;
+            return Ok(None);
+        }
+        let listing = PasteInboxListing {
+            id: id.to_owned(),
+            data_type: DataType::Bundle,
+            filename: None,
+            created_at: epoch_secs(),
+        };
+        for recipient in &request.recipients {
+            multi_recipient::ActiveModel {
+                paste_uid: Set(uid.clone()),
+                recipient_kid: Set(recipient.recipient.recipient_kid.to_vec()),
+                recipient_pub: Set(recipient.recipient_pub.to_vec()),
+                ephemeral_pub: Set(recipient.recipient.ephemeral_pub.to_vec()),
+                nonce: Set(recipient.recipient.nonce.to_vec()),
+                sealed_cek: Set(recipient.recipient.sealed_cek.to_vec()),
+                xwing_ciphertext: Set(recipient.xwing_ciphertext.clone()),
+            }
+            .insert(&txn)
+            .await
+            .wrap_err("Failed to insert multi-recipient envelope")?;
+            recipient_inbox::ActiveModel {
+                recipient_kid: Set(recipient.recipient.recipient_kid.to_vec()),
+                paste_uid: Set(uid.clone()),
+                listing: Set(encode(&listing)),
+            }
+            .insert(&txn)
+            .await
+            .wrap_err("Failed to insert recipient inbox listing")?;
+        }
+        txn.commit().await.wrap_err("Failed to commit paste")?;
+        self.increment_stat("pastes_all_time").await;
+        self.increment_stat(&day_key("pastes_day")).await;
+        Ok(Some(uid))
+    }
+
     async fn create_encrypted_paste(
         &self,
         request: &mitsuzo_types::CreatePasteV2Request,
@@ -1476,6 +1621,11 @@ impl DataStore {
             .exec(&txn)
             .await
             .wrap_err("Failed to delete recipient envelope")?;
+        multi_recipient::Entity::delete_many()
+            .filter(multi_recipient::Column::PasteUid.eq(uid.to_owned()))
+            .exec(&txn)
+            .await
+            .wrap_err("Failed to delete multi-recipient envelopes")?;
         chunk::Entity::delete_many()
             .filter(chunk::Column::PasteUid.eq(uid.to_owned()))
             .exec(&txn)
@@ -1744,6 +1894,45 @@ impl DataStore {
             .ok()
             .flatten()?
             .xwing_ciphertext
+    }
+
+    pub async fn has_multi_recipients(&self, uid: &str) -> bool {
+        multi_recipient::Entity::find()
+            .filter(multi_recipient::Column::PasteUid.eq(uid.to_owned()))
+            .one(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub async fn get_multi_recipient(
+        &self,
+        uid: &str,
+        kid_query: &[u8],
+    ) -> Option<MultiRecipientRecord> {
+        let _ = self.paste_by_uid_raw(uid).await.filter(is_active)?;
+        let rows = multi_recipient::Entity::find()
+            .filter(multi_recipient::Column::PasteUid.eq(uid.to_owned()))
+            .all(&self.db)
+            .await
+            .ok()?;
+        rows.into_iter().find_map(|row| {
+            let kid = arr32(&row.recipient_kid)?;
+            if !kid_query_matches(&kid, kid_query) {
+                return None;
+            }
+            Some(MultiRecipientRecord {
+                envelope: RecipientEnvelope {
+                    recipient_kid: kid,
+                    ephemeral_pub: arr32(&row.ephemeral_pub)?,
+                    nonce: row.nonce.try_into().ok()?,
+                    sealed_cek: row.sealed_cek.try_into().ok()?,
+                },
+                recipient_pub: arr32(&row.recipient_pub)?,
+                xwing_ciphertext: row.xwing_ciphertext,
+            })
+        })
     }
 
     /// Non-expired finalized recipient-mode pastes addressed to an account.

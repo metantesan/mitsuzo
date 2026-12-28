@@ -8,7 +8,7 @@ async fn migrations_are_idempotent_and_reversible() {
 
     Migrator::up(&db, None).await.unwrap();
     let applied_once = Migrator::get_applied_migrations(&db).await.unwrap();
-    assert_eq!(applied_once.len(), 8);
+    assert_eq!(applied_once.len(), 9);
 
     // Startup may call the migrator more than once; this must be harmless.
     Migrator::up(&db, None).await.unwrap();
@@ -97,14 +97,14 @@ async fn failed_uuid_backfill_rolls_back_schema_and_retries() {
     );
     assert_eq!(
         Migrator::get_applied_migrations(&db).await.unwrap().len(),
-        8
+        9
     );
 
     assert!(Migrator::down(&db, Some(1)).await.is_err());
     assert!(schema.has_column("pastes", "content_nonce").await.unwrap());
     assert_eq!(
         Migrator::get_applied_migrations(&db).await.unwrap().len(),
-        8
+        9
     );
 }
 
